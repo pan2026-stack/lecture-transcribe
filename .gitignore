@@ -23,3 +23,22 @@ tools/ruffpy/
 node_modules/
 __pycache__/
 commit-msg.txt
+
+# 大文件 / 运行产物 / 本机数据（不提交）
+models/
+logs/
+backups/
+archive/
+retired/
+frames/
+mockup/
+icon-src/
+*.exe
+*.onnx
+*.ts
+jieba.cache
+*.part
+
+# 临时探针/轮子
+tools/_probe/
+*.whl

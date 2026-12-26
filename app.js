@@ -17,37 +17,19 @@
   const MAIN_LABEL = { idle: '开始听课', recording: '结束并保存', busy: '正在收尾…' };
 
 
-  // 分裂时冒几个液体泡泡
-  function spawnSplash(hostEl, count) {
-    if (!hostEl) return;
-    const rect = hostEl.getBoundingClientRect();
-    const parent = hostEl.offsetParent || document.body;
-    const prect = parent.getBoundingClientRect();
-    for (let i = 0; i < count; i += 1) {
-      const dot = document.createElement('span');
-      dot.className = 'splash';
-      const size = 4 + Math.random() * 7;
-      dot.style.width = size + 'px';
-      dot.style.height = size + 'px';
-      dot.style.left = (rect.left - prect.left + rect.width * (0.15 + Math.random() * 0.7)) + 'px';
-      dot.style.top = (rect.top - prect.top + rect.height * 0.35) + 'px';
-      dot.style.setProperty('--dx', (Math.random() * 40 - 20).toFixed(0) + 'px');
-      dot.style.setProperty('--dy', (-20 - Math.random() * 30).toFixed(0) + 'px');
-      parent.appendChild(dot);
-      setTimeout(() => dot.remove(), 760);
-    }
-  }
-
   function setMainState(state) {
     if (!btnMain) return;
     mainState = state;
     btnMain.dataset.state = state;
     btnMain.disabled = state === 'busy';
+    const text = MAIN_LABEL[state];
+    btnMain.setAttribute('aria-label', text);
     const label = btnMain.querySelector('.bm-label');
-    if (label) label.textContent = MAIN_LABEL[state] || '开始听课';
+    if (label) label.textContent = text;
   }
   const btnCopy = $('btnCopy'), btnSettings = $('btnSettings'), btnNotes = $('btnNotes');
   const elModeChip = $('modeChip'), btnRecover = $('btnRecover'), btnBackfill = $('btnBackfill');
+  const btnOrphans = $('btnOrphans');
   const elSaved = $('savedPath'), elFoot = $('footInfo');
   const elConnAsr = $('connAsr'), elConnNotes = $('connNotes');
   const notesModal = $('notesModal'), notesBody = $('notesBody'), notesPath = $('notesPath');
@@ -88,6 +70,9 @@
   let startPending = false;   // 防止「开始听课」被连点，起两套录音与计时器
   let serviceStopped = false; // 服务被「停止服务」关掉：界面置灰，等它重新起来
   let pingFailStreak = 0;     // 连续探活失败次数：一次失败先不报断开，避免误报
+  // 提前声明：错误上报在页面初始化早期也要能读到这两个值
+  let serverDown = false;     // 本地服务是否判定断开
+  let lastPingMs = -1;        // 最近一次 /api/ping 耗时（ms），-1=还没测过
   let sessionTitle = '';      // 本节课程名，开始前填写，存稿和整理都用它
   const TITLES_KEY = 'lecture-transcribe:titles';
 
@@ -237,7 +222,7 @@
   function fillResumeModal(info) {
     const titleEl = $('resumeTitle');
     const subEl = $('resumeSub');
-    if (titleEl) titleEl.textContent = `上次还有 ${info.count} 段没整理（约 ${fmtClock((info.durationSec || 0) * 1000)}）`;
+    if (titleEl) titleEl.textContent = `上次还有 ${contentCountLabel(info.merged, info.annotations)}没整理（约 ${fmtClock((info.durationSec || 0) * 1000)}）`;
     if (subEl) {
       subEl.dataset.old = '';
       subEl.textContent = `上次那节是《${info.title}》。继续录音会接在后面；另外两个选项会先存一份转写稿。`;
@@ -298,13 +283,14 @@
     if (!info) return info;
     let fresh = null;
     try { fresh = collectUncurated(); } catch (_) { fresh = null; }
-    if (!fresh || !fresh.count) return info;
+    if (!fresh || !fresh.count || fresh.session !== info.session) return info;
     return {
       ...info,
       merged: fresh.merged,
       count: fresh.count,
       durationSec: Math.max(Number(info.durationSec) || 0, Number(fresh.durationSec) || 0),
       draft: info.draft || fresh.draft,
+      annotations: fresh.annotations,
       shots: (fresh.shots && fresh.shots.length) ? fresh.shots : info.shots,
     };
   }
@@ -313,12 +299,13 @@
     if (resumeBusy || !resumeInfo) return;
     const info = resumeInfo;
     closeResumeModal();
-    if (!segments.some((s) => (s.text || '').trim()) && info.draft) {
+    if (!info.hasPage && info.draft) {
       hydrateDraftToPage(info.draft);
     } else {
       ensureTranscriptRows();
     }
     ensureContinuity(info);
+    sessionWasResumed = true;
     start({ resume: true, hint: `继续上次的录音（已 ${fmtClock(recordedSec * 1000)}），接着往后记。` });
   }
 
@@ -326,15 +313,20 @@
     const segs = (info.merged || []).filter((s) => (s.text || '').trim()).map((s) => ({
       time: s.time, text: s.text, tr: s.tr || '', spk: Number(s.spk) || 0,
     }));
-    if (!segs.length) return { ok: false, error: '没有可保存的内容' };
+    if (!segs.length && !info.annotations.length) return { ok: false, error: '没有可保存的内容' };
     const res = await postJsonRetry('/api/save', {
       title: info.title || defaultTitle(),
       duration: fmtClock((info.durationSec || 0) * 1000),
+      session: info.session,
+      resume: true,
+      basePath: knownTranscriptPath(info.session),
       segments: segs,
-      shots: info.shots || shots.map((x) => ({ sec: x.sec, name: x.name })),
+      annotations: info.annotations,
+      shots: info.shots,
     }, 4, 1500);
     if (!res.ok) return { ok: false, error: (res.error && res.error.message) || '保存失败' };
     if (!res.data || !res.data.path) return { ok: false, error: '服务没有返回文件路径' };
+    rememberDocPath('s:' + info.session, 'transcript', res.data.path);
     return { ok: true, path: res.data.path };
   }
 
@@ -343,6 +335,7 @@
     clearStored();
     hideBanner();               // 上一节的「已接回 / 没整理」提示别留到新一节
     segments = [];
+    resetAnnotations();
     seqNo = 0;
     recordedSec = 0;
     sessionId = 'S' + Date.now();
@@ -352,6 +345,7 @@
     pageCurated = true;
     dirty = false;
     restoredSameSession = false;
+    sessionWasResumed = false;
     trQueue.length = 0;
     trBusy = false;
     stored.length = 0;
@@ -404,16 +398,23 @@
       showResumeError('转写稿没存上，先别开始。检查本地服务后再试一次。');
       return;
     }
+    if (!info.merged.length) {
+      markSessionDone(info.session, info.title);
+      closeResumeModal();
+      clearPageForNewSession({ archivedPath: saved.path });
+      openCourseModal();
+      return;
+    }
     setResumeBusy('正在提交后台整理…');
     const job = startJob(`后台整理 ${info.title}`);
     updateJob(job, {
       kind: 'background', draftTitle: info.title,
-      draftSessionId: (info.draft && info.draft.sessionId) || sessionId,
+      draftSessionId: info.session,
       transcript: saved.path, detail: '提交后台整理…', pct: 1,
     });
     let serverJob = '';
     try {
-      serverJob = await submitBackgroundNotes(info, job);
+      serverJob = await submitBackgroundNotes(info, job, saved.path);
     } catch (err) {
       updateJob(job, {
         status: 'error', detail: '提交失败：' + String(err.message || err).slice(0, 50),
@@ -451,7 +452,7 @@
       showResumeError('转写稿没存上，先别清空。检查本地服务后再试一次。');
       return;
     }
-    removeDraft(info.title);
+    markSessionDone(info.session, info.title);
     setResumeBusy(false);
     closeResumeModal();
     clearPageForNewSession({ archivedPath: saved.path });
@@ -461,7 +462,8 @@
   function requestStart() {
     if (running || startPending || mainState === 'busy') return;
     if (serviceStopped) {
-      showBanner('服务已停止，先重新打开软件/启动脚本，等这页恢复后再开始。');
+      showBanner('服务已停止，先重新打开软件/启动脚本，等这页恢复后再开始。',
+        { kind: 'error', sticky: true });
       return;
     }
     const info = collectUncurated();
@@ -473,27 +475,27 @@
     const d = latestDraft();
     if (!d) return;
     const info = collectUncurated();
-    if (info.count > 0 && info.draft) openResumeModal(info);
-    else openResumeModal({
-      count: draftCount(d), title: d.title, durationSec: d.recordedSec || 0,
-      draft: d, merged: mergeForNotes([], d.title).segments, hasPage: false,
-    });
+    if (info.count) openResumeModal(info);
   }
 
   function organizeDraftFromBar() {
     const d = latestDraft();
     if (!d) return;
-    const pageSegs = segments.filter((s) => (s.text || '').trim());
-    if (pageSegs.length && pageTitle && pageTitle !== d.title) {
-      showBanner(`页面这节是《${pageTitle}》，和草稿《${d.title}》不是同一门课，先不合并。`);
+    const hasPage = hasPageContent();
+    if (hasPage && d.sessionId !== sessionId) {
+      showBanner(`页面这节是《${pageTitle}》，和草稿《${d.title}》不是同一门课，先不合并。`,
+        { kind: 'warning', sticky: true });
       return;
     }
-    if (!pageSegs.length) hydrateDraftToPage(d);
+    if (!hasPage) hydrateDraftToPage(d);
     generateNotes({ fromDraftBar: true });
   }
 
 
   let recordedSec = 0;
+  let annotations = [];
+  let annotationEdit = null;
+  let annotationSessionClosed = false;
   let lastSampleRate = 44100;
   let silenceMs = 0;
   let noiseFloor = 0.02;    // 噪声底，只会往下收敛
@@ -508,6 +510,10 @@
   let lastRecogErr = '';   // 最近一次识别失败的原因，降级时一并显示
   let seqNo = 0;
   const stored = [];          // 已存盘待识别的片段 {seq, timeLabel, node}
+  const deferredUploads = new Map();
+  const confirmedDeferred = new Map();
+  let deferredUploadDb;
+  let deferredUploadTimer;
   let recoverBusy = false;
   // 降级不是终点：服务连续正常 10 秒就自动补识别；失败 10s→30s 退避，不刷屏
   const AUTO_RECOVER_GRACE_MS = 10000;
@@ -518,6 +524,11 @@
   let autoRecoverTimer = null;
   let lastRecoverErr = '';     // 自动补识别失败原因，界面上要说清楚
   const recoverLog = [];       // 最近几轮补识别结果（调试/自检用）
+  // 补识别并发：默认 3；任一失败立刻降到 1；连续 2 轮全成功升一级（最多 3）
+  const RECOVER_MAX_CONCURRENCY = 3;
+  let recoverConcurrency = RECOVER_MAX_CONCURRENCY;
+  let recoverSuccessRounds = 0;
+  let recoverInflight = 0;     // 正在飞的 /api/transcribe-file 数量
   let notesReady = false;     // 配了 DeepSeek KEY 才在结束时自动整理
 
   const STORE_KEY = 'lecture-transcribe:lastSession';
@@ -527,6 +538,71 @@
   // { version:1, drafts:[{ title, at, updatedAt, sessionId, sessionBaseAt, recordedSec, shots, segments:[{at,time,text,tr,spk,seq}] }] }
   let draftStore = { version: 1, drafts: [] };
   let draftSaveTimer = null;
+  let sessionWasResumed = false;
+
+  // ---------------- 「这节已经整理完」的落盘标记 ----------------
+  // 只放在内存里不够：关页/重开、后台整理在关页期间跑完，都会让用户又看到
+  // 「上次还有 N 段没整理」，再点一次就把同一份稿子又存一份。
+  const DONE_KEY = 'lt:doneSessions';      // { 's:<sessionId>' | 't:<标题>': 时间戳 }
+
+  function loadDoneSessions() {
+    try {
+      const data = JSON.parse(localStorage.getItem(DONE_KEY) || '{}');
+      return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+    } catch (_) { return {}; }
+  }
+
+  function sessionIsDone(sid, title) {
+    const map = loadDoneSessions();
+    if (sid) return !!map['s:' + sid];
+    return !!(title && map['t:' + title]);
+  }
+
+  // 把存档页标成「已整理」，重开时不再算未整理内容
+  function markStoredCurated(sid) {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (!raw) return;
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== 'object') return;
+      if (sid && data.sessionId && data.sessionId !== sid) return;
+      data.curated = true;
+      data.curatedAt = Date.now();
+      localStorage.setItem(STORE_KEY, JSON.stringify(data));
+    } catch (_) { /* 隐私模式忽略 */ }
+  }
+
+  // 整理完成（讲稿/笔记已生成）的统一收尾：清草稿 + 落盘完成标记
+  function markSessionDone(sid, title, opts = {}) {
+    const key = sid ? 's:' + sid : (title ? 't:' + title : '');
+    if (key) {
+      try {
+        const map = loadDoneSessions();
+        map[key] = Date.now();
+        const keys = Object.keys(map).sort((a, b) => (Number(map[a]) || 0) - (Number(map[b]) || 0));
+        keys.slice(0, Math.max(0, keys.length - 120)).forEach((k) => { delete map[k]; });
+        localStorage.setItem(DONE_KEY, JSON.stringify(map));
+      } catch (_) { /* 隐私模式忽略 */ }
+    }
+    // 就是当前这一页：立刻改成「已整理」，不用等下次重开
+    const samePage = sid ? sid === sessionId : !!(title && title === (pageTitle || sessionTitle));
+    if (samePage) {
+      pageCurated = true;
+      restoredSameSession = false;
+    }
+    if (opts.keepDraft !== true) removeDraft(title, sid);
+    markStoredCurated(sid);
+    if (samePage && typeof renderDraftBar === 'function') renderDraftBar();
+  }
+
+  // 这个 session 之前存过的转写稿路径（续录保存要写回同一份，不能新开一份）
+  function knownTranscriptPath(sid) {
+    if (!sid) return '';
+    try {
+      const entry = loadDocPathMap()['s:' + sid];
+      return (entry && entry.transcript) || '';
+    } catch (_) { return ''; }
+  }
 
   function loadDrafts() {
     try {
@@ -546,6 +622,7 @@
             sessionId: d.sessionId || '',
             sessionBaseAt: Number(d.sessionBaseAt) || 0,
             recordedSec: Number(d.recordedSec) || 0,
+            annotations: copyAnnotations(d.annotations),
             shots: Array.isArray(d.shots) ? d.shots.filter((x) => x && x.name) : [],
             segments: Array.isArray(d.segments)
               ? d.segments.filter((s) => s && (s.text || '').trim()).map((s) => ({
@@ -558,7 +635,9 @@
               }))
               : [],
           }))
-          .filter((d) => d.segments.length),
+          .filter((d) => draftCount(d))
+          // 已经整理完的那一节，草稿就是残留：别再拿出来喊「上次没整理」
+          .filter((d) => !sessionIsDone(d.sessionId, d.title)),
       };
     } catch (_) { draftStore = { version: 1, drafts: [] }; }
   }
@@ -568,7 +647,12 @@
   }
 
   function draftCount(d) {
-    return d ? (d.segments || []).filter((s) => (s.text || '').trim()).length : 0;
+    return d ? d.segments.filter((s) => (s.text || '').trim()).length + d.annotations.length : 0;
+  }
+
+  function contentCountLabel(subtitles, entries) {
+    return [subtitles.length && `${subtitles.length} 段`, entries.length && `${entries.length} 条批注`]
+      .filter(Boolean).join('、');
   }
 
   function draftFor(title, sid) {
@@ -588,15 +672,16 @@
     if (!d) {
       d = {
         title, at: 0, updatedAt: Date.now(), sessionId: sid || '',
-        sessionBaseAt: 0, recordedSec: 0, shots: [], segments: [],
+        sessionBaseAt: 0, recordedSec: 0, shots: [], segments: [], annotations: [],
       };
       draftStore.drafts.unshift(d);
     }
     return d;
   }
 
-  function backgroundJobFor(title) {
-    return jobs.find((j) => j.kind === 'background' && j.status === 'running' && j.draftTitle === title) || null;
+  function backgroundJobFor(draft) {
+    return jobs.find((j) => (j.kind === 'background' || j.kind === 'finish') && j.status === 'running'
+      && (draft.sessionId ? j.draftSessionId === draft.sessionId : j.draftTitle === draft.title)) || null;
   }
 
   // 两段列表合并去重：同一个 at 只留一条，后来者覆盖文字/译文；按 at 排序
@@ -633,7 +718,7 @@
   function syncDraftFromSegments(title, list, meta = {}) {
     if (!title) return;
     const segs = (list || []).filter((s) => (s.text || '').trim());
-    if (!segs.length) return;
+    if (!segs.length && !meta.annotations?.length && !draftFor(title, meta.sessionId)) return;
     const d = ensureDraft(title, meta.sessionId || '');
     d.segments = mergeSegmentLists(d.segments, segs).map((s) => ({
       at: s.at, time: s.time, text: s.text, tr: s.tr || '', spk: Number(s.spk) || 0, seq: s.seq,
@@ -644,6 +729,11 @@
     d.sessionBaseAt = Number(meta.sessionBaseAt) || d.sessionBaseAt || 0;
     d.recordedSec = Math.max(Number(d.recordedSec) || 0, Number(meta.recordedSec) || 0);
     if (Array.isArray(meta.shots)) d.shots = meta.shots;
+    if (Array.isArray(meta.annotations)) d.annotations = copyAnnotations(meta.annotations);
+    if (!draftCount(d)) {
+      removeDraft(title, d.sessionId);
+      return;
+    }
     saveDraftsSoon();
     renderDraftBar();
   }
@@ -660,6 +750,7 @@
       sessionId,
       sessionBaseAt,
       recordedSec,
+      annotations,
       shots: shots.map((x) => ({ sec: x.sec, name: x.name })),
     });
   }
@@ -730,7 +821,7 @@
     if (!d) return null;
     return {
       kind: 'draft',
-      text: `上次还有 ${draftCount(d)} 段没整理（《${d.title}》，约 ${fmtClock((d.recordedSec || 0) * 1000)}）`,
+      text: `上次还有 ${contentCountLabel(d.segments, d.annotations)}没整理（《${d.title}》，约 ${fmtClock((d.recordedSec || 0) * 1000)}）`,
       draft: d,
       count: draftCount(d),
     };
@@ -750,6 +841,7 @@
   }
 
   function persistSession() {
+    let saved = false;
     try {
       localStorage.setItem(STORE_KEY, JSON.stringify({
         at: Date.now(),
@@ -758,14 +850,18 @@
         sessionBaseAt,
         recordedSec,
         seqNo,
+        annotations,
+        dirty,
         segments: segments.map((x) => ({
           seq: x.seq, at: x.at, time: x.time, text: x.text, tr: x.tr || '',
           spk: spkLabels[String(x.seq)] || 0,
         })),
         shots: shots.map((x) => ({ sec: x.sec, name: x.name })),
       }));
+      saved = true;
     } catch (_) { /* 隐私模式等情况忽略 */ }
     scheduleDraftSync();
+    return saved;
   }
 
   function scheduleDraftSync() {
@@ -778,6 +874,67 @@
     }, 500);
   }
 
+  // ------------------------------------------------------------ 已落盘文档清单
+  // 粘贴 / 拖进来的图片要补进「已经存在」的转写稿、讲稿、笔记。路径存在本地，
+  // 刷新页面或关掉再打开也能找到（服务端只接受知识库 / sessions 里的 .md）。
+  const DOC_PATHS_KEY = 'lt:docPaths';
+
+  function loadDocPathMap() {
+    try {
+      const raw = localStorage.getItem(DOC_PATHS_KEY);
+      const map = raw ? JSON.parse(raw) : {};
+      return map && typeof map === 'object' && !Array.isArray(map) ? map : {};
+    } catch (_) { return {}; }
+  }
+
+  function rememberDocPath(key, kind, path) {
+    if (!key || !path) return;
+    try {
+      const map = loadDocPathMap();
+      const entry = map[key] && typeof map[key] === 'object' ? map[key] : {};
+      entry[kind] = String(path);
+      entry.at = Date.now();
+      map[key] = entry;
+      const keys = Object.keys(map);
+      if (keys.length > 60) {
+        keys.sort((a, b) => (Number(map[a].at) || 0) - (Number(map[b].at) || 0))
+          .slice(0, keys.length - 60).forEach((k) => { delete map[k]; });
+      }
+      localStorage.setItem(DOC_PATHS_KEY, JSON.stringify(map));
+    } catch (_) { /* 隐私模式忽略 */ }
+  }
+
+  function currentDocTitle() {
+    return pageTitle || sessionTitle || (latestDraft() && latestDraft().title) || '';
+  }
+
+  function currentDocPaths() {
+    const out = new Set();
+    [lastArticlePath, lastNotesPath].forEach((p) => { if (p) out.add(p); });
+    const map = loadDocPathMap();
+    const keys = [];
+    const title = currentDocTitle();
+    if (title) keys.push('t:' + title);
+    if (sessionId) keys.push('s:' + sessionId);
+    keys.forEach((k) => {
+      const entry = map[k];
+      if (!entry) return;
+      ['transcript', 'article', 'notes'].forEach((x) => { if (entry[x]) out.add(entry[x]); });
+    });
+    // 处理页里同一门课的历史文档（jobs 存在 localStorage，刷新后还在）
+    try {
+      const list = JSON.parse(localStorage.getItem(JOBS_KEY) || '[]');
+      if (Array.isArray(list) && title) {
+        list.forEach((j) => {
+          const jt = String((j && (j.draftTitle || j.title)) || '');
+          if (!jt || !(jt === title || jt.includes(title) || title.includes(jt))) return;
+          [j.transcript, j.article, j.notes].forEach((p) => { if (p) out.add(p); });
+        });
+      }
+    } catch (_) { /* 忽略坏数据 */ }
+    return Array.from(out);
+  }
+
   function restoreSession() {
     setTimeout(() => { if (!running) flashEmotion('05', '02', 1800); }, 400);   // 苏醒
     let data;
@@ -786,13 +943,21 @@
       if (!raw) return 0;
       data = JSON.parse(raw);
     } catch (_) { return 0; }
-    const list = (data && data.segments) || [];
-    restoredSameSession = list.length > 0;
+    if (!data) return 0;
+    const list = data.segments || [];
+    const storedDraft = data.sessionId && draftFor(data.title, data.sessionId);
+    annotations = copyAnnotations(data.annotations ?? storedDraft?.annotations);
+    // 这页已经整理过了（笔记/讲稿生成了）就别再接回成「未整理」：否则重开一次
+    // 页面就又多一次「上次还有 N 段没整理」，点整理还会把整份稿子再存一遍。
+    const pageDone = data.curated === true || sessionIsDone(data.sessionId, data.title);
+    const count = list.length + annotations.length;
+    restoredSameSession = count > 0 && !pageDone;
     if (Array.isArray(data && data.shots)) {
       shots = data.shots.filter((x) => x && x.name).map((x) => ({ sec: Number(x.sec) || 0, name: x.name }));
       updateCamCount();
+      renderShotRows();       // 没有文字段时也要把图片显示回来
     }
-    if (!list.length) return 0;
+    if (!count) return 0;
 
     pageTitle = data.title || '';
     sessionId = data.sessionId || sessionId;
@@ -831,8 +996,11 @@
       maxSeq = Math.max(maxSeq, item.seq || 0);
     });
     seqNo = Math.max(seqNo, maxSeq);
-    pageCurated = false;
-    dirty = false;
+    pageCurated = pageDone;
+    dirty = !pageDone && data.dirty === true;
+    if (pageDone) removeDraft(pageTitle, sessionId);   // 已整理那节的残留草稿，就地清掉
+    renderShotRows();          // 段落行建好后再把图片按时间插回去
+    renderAnnotationRows();
     updateStats();
     syncNotesButton();
     const badge = $('txMode');
@@ -841,14 +1009,14 @@
       const pageKeys = new Set(list.map((s) => `a${Math.round(Number(s.at) || 0)}`));
       const extra = d ? d.segments.filter((s) => !pageKeys.has(`a${Math.round(Number(s.at) || 0)}`)).length : 0;
       badge.textContent = extra
-        ? `上次的记录 ${list.length} 段 · 草稿里另有 ${extra} 段`
-        : `上次的记录 ${list.length} 段`;
+        ? `上次的记录 ${contentCountLabel(list, annotations)} · 草稿里另有 ${extra} 段`
+        : `上次的记录 ${contentCountLabel(list, annotations)}`;
       badge.classList.remove('hidden');
     }
     const wrap = document.querySelector('.transcript-wrap');
     if (wrap) wrap.classList.add('restored');
-    if (segments.some((s) => (s.text || '').trim())) syncDraftFromPage();
-    return list.length;
+    if (!pageCurated) syncDraftFromPage();
+    return count;
   }
 
   function clearStored() {
@@ -873,30 +1041,31 @@
   }
 
   // 当前页 + 同课程名的未整理草稿合并；用最早一段做原点重排 mm:ss，保证单调递增
-  function mergeForNotes(pageList, title, forcedDraft) {
-    const page = normalizeSegAt(pageList, sessionBaseAt || Date.now());
-    // 有页面内容时按 sessionId 找草稿：同一门课换了一节（新 sessionId）不混进去
-    let d = forcedDraft || null;
-    if (!d) {
-      d = page.length ? draftFor(title, sessionId) : draftStore.drafts
-        .filter((x) => x.title === title && draftCount(x) > 0)
-        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
-    }
-    const draft = d ? normalizeSegAt(d.segments, d.sessionBaseAt || sessionBaseAt || Date.now()) : [];
+  function currentLessonScope() {
+    return { session: sessionId, sessionBaseAt, recordedSec, shots, annotations };
+  }
+
+  function draftLessonScope(draft) {
+    return { ...draft, session: draft.sessionId };
+  }
+
+  function mergeForNotes(pageList, title, forcedDraft, scope = currentLessonScope()) {
+    const page = normalizeSegAt(pageList, scope.sessionBaseAt || Date.now());
+    const d = forcedDraft || draftFor(title, scope.session);
+    const lessonAnnotations = copyAnnotations(scope.annotations);
+    const draft = d ? normalizeSegAt(d.segments, d.sessionBaseAt || scope.sessionBaseAt || Date.now()) : [];
     const pageKeys = new Set(page.map((s) => `a${Math.round(s.at)}`));
     const merged = mergeSegmentLists(draft, page).map((s) => ({
       at: s.at, time: s.time, text: s.text, tr: s.tr || '',
       spk: Number(s.spk) || 0, seq: Number(s.seq) || 0, fromDraft: s.fromDraft,
     }));
-    if (!merged.length) {
-      return { title, segments: [], added: 0, durationSec: 0, shots: shots.map((x) => ({ sec: x.sec, name: x.name })) };
-    }
     merged.sort((a, b) => (a.at - b.at) || (a.seq - b.seq));
-    const origin = merged[0].at;
+    const firstAt = merged[0]?.at || 0;
+    const origin = (lessonAnnotations.length && scope.sessionBaseAt) || firstAt;
     let last = -1;
     merged.forEach((s) => {
       let sec = Math.max(0, Math.round((s.at - origin) / 1000));
-      if (sec <= last) sec = last + 1;
+      if (!lessonAnnotations.length && sec <= last) sec = last + 1;
       s.time = fmtMMSS(sec);
       last = sec;
     });
@@ -904,9 +1073,11 @@
     return {
       title,
       segments: merged,
+      annotations: lessonAnnotations,
       added,
-      durationSec: Math.max(last + 1, Number(recordedSec) || 0, Number(d && d.recordedSec) || 0),
-      shots: (Array.isArray(d && d.shots) && d.shots.length ? d.shots : shots.map((x) => ({ sec: x.sec, name: x.name }))),
+      durationSec: Math.max(last + 1, Number(scope.recordedSec) || 0, Number(d && d.recordedSec) || 0,
+        ...lessonAnnotations.map((item) => item.offsetMs / 1000)),
+      shots: (Array.isArray(d && d.shots) && d.shots.length ? d.shots : scope.shots.map((x) => ({ sec: x.sec, name: x.name }))),
     };
   }
 
@@ -930,25 +1101,28 @@
       rec.spkEl = node.spk;
     });
     paintSpeakers();
+    renderShotRows();
+    renderAnnotationRows();
   }
 
   function ensureTranscriptRows() {
     const rows = elTranscript.querySelectorAll('.seg').length;
     const usable = segments.filter((s) => (s.text || '').trim()).length;
-    if (usable && rows < usable) renderSegmentsToTranscript();
+    if ((usable && rows < usable) ||
+      (annotations.length && !elTranscript.querySelector('.annotation-row'))) renderSegmentsToTranscript();
   }
 
   function hydrateDraftToPage(d) {
     if (!d || !draftCount(d)) return false;
+    resetAnnotations();
+    annotations = copyAnnotations(d.annotations);
     pageTitle = d.title;
     sessionTitle = d.title;
-    sessionId = d.sessionId || ('S' + Date.now());
-    recordedSec = Math.max(Number(d.recordedSec) || 0, estimateRecordedSec());
+    sessionId = d.sessionId || sessionId || ('S' + Date.now());   // 老草稿没记 sessionId 时沿用页面这一节
+    recordedSec = Number(d.recordedSec) || 0;
     sessionBaseAt = Number(d.sessionBaseAt) || (Date.now() - recordedSec * 1000);
-    if (Array.isArray(d.shots) && d.shots.length) {
-      shots = d.shots.filter((x) => x && x.name).map((x) => ({ sec: Number(x.sec) || 0, name: x.name }));
-      updateCamCount();
-    }
+    shots = d.shots.map((x) => ({ sec: Number(x.sec) || 0, name: x.name }));
+    updateCamCount();
     elTranscript.innerHTML = '';
     segments = [];
     let maxSeq = 0;
@@ -961,7 +1135,7 @@
         node.tr.classList.remove('hidden');
         node.tr.textContent = item.tr;
       }
-      if (item.spk) spkLabels[String(item.seq)] = item.spk;
+      if (diarizeEnabled && item.spk) spkLabels[String(item.seq)] = item.spk;
       segments.push({
         seq: Number(item.seq) || 0,
         at: Number(item.at) || sessionBaseAt,
@@ -976,15 +1150,15 @@
       });
       maxSeq = Math.max(maxSeq, Number(item.seq) || 0);
     });
-    seqNo = Math.max(seqNo, maxSeq);
+    seqNo = maxSeq;
     recordedSec = Math.max(recordedSec, estimateRecordedSec());
     pageCurated = false;
-    dirty = false;
+    dirty = annotations.length > 0;
     const t = $('txTitle');
     if (t) t.textContent = pageTitle;
     const badge = $('txMode');
     if (badge) {
-      badge.textContent = `上次的记录 ${segments.length} 段`;
+      badge.textContent = `上次的记录 ${contentCountLabel(segments, annotations)}`;
       badge.classList.remove('hidden');
     }
     const wrap = document.querySelector('.transcript-wrap');
@@ -999,38 +1173,27 @@
   // 点「开始听课」前先看有没有还没整理的内容。返回值直接喂给三选一弹窗。
   function collectUncurated() {
     const pageSegs = segments.filter((s) => (s.text || '').trim());
-    let title = pageTitle || sessionTitle || '';
-    let d = pageSegs.length ? draftFor(title, sessionId) : draftFor(title);
-    if (!title) {
-      const ld = latestDraft();
-      if (ld) { title = ld.title; d = ld; }
-    }
-    if (!title && pageSegs.length) title = recentTitles()[0] || defaultTitle();
-    if (!d && title) d = draftFor(title);
-    // 后台正在整理的那份草稿不算「还没整理」，别拿它再开一轮
-    if (!pageSegs.length && d && backgroundJobFor(d.title)) {
-      return { count: 0, title, durationSec: 0, draft: null, merged: [] };
-    }
-    if (pageCurated && !d) return { count: 0, title: '', durationSec: 0, draft: null, merged: [] };
-    const mergedInfo = mergeForNotes(pageSegs, title);
-    const count = mergedInfo.segments.length;
-    if (!count) return { count: 0, title, durationSec: 0, draft: d, merged: [] };
-    const firstAt = mergedInfo.segments[0].at;
-    const lastAt = mergedInfo.segments[mergedInfo.segments.length - 1].at;
-    let durationSec = Math.max(
-      Number(recordedSec) || 0,
-      Number(d && d.recordedSec) || 0,
-      estimateRecordedSec(),
-      Math.round((lastAt - firstAt) / 1000) + segSeconds,
-    );
+    const hasPage = !pageCurated && !annotationSessionClosed && hasPageContent();
+    const title = pageTitle || sessionTitle;
+    const d = hasPage ? draftFor(title, sessionId) : latestDraft();
+    if ((!hasPage && !d) || (d && backgroundJobFor(d))) return { count: 0 };
+    const scope = hasPage ? currentLessonScope() : draftLessonScope(d);
+    const mergedInfo = mergeForNotes(hasPage ? pageSegs : [], hasPage ? title : d.title, d, scope);
+    const count = mergedInfo.segments.length + mergedInfo.annotations.length;
+    const firstAt = mergedInfo.segments[0]?.at || scope.sessionBaseAt;
+    const lastAt = mergedInfo.segments[mergedInfo.segments.length - 1]?.at;
+    const durationSec = Math.max(mergedInfo.durationSec, hasPage ? estimateRecordedSec() : 0,
+      lastAt ? Math.round((lastAt - firstAt) / 1000) + segSeconds : 0);
     return {
       count,
-      title: title || '上一节',
+      title: mergedInfo.title || '上一节',
+      session: scope.session,
       durationSec,
       draft: d,
       merged: mergedInfo.segments,
+      annotations: mergedInfo.annotations,
       shots: mergedInfo.shots,
-      hasPage: pageSegs.length > 0,
+      hasPage,
       startedAt: firstAt ? new Date(firstAt) : null,
     };
   }
@@ -1053,29 +1216,153 @@
   window.addEventListener('unhandledrejection', (e) => {
     const r = e.reason || {};
     window.__lastError = 'Promise: ' + (r.message || r) + ' @' + ((r.stack || '').split('\\n')[1] || '');
-    const b = $('banner');
-    if (b) {
-      b.textContent = '脚本异常：' + (r.message || r);
-      b.classList.remove('hidden');
-    }
+    paintScriptErrorBanner('脚本异常：' + (r.message || r));
   });
   // 自测钩子：确定性触发一次上报
   window.__errTest = (msg) => reportClientError('qa', new Error(msg || 'qa error'), 'hook');
 
   window.addEventListener('error', (e) => {
     window.__lastError = (e.message || '') + ' @' + (e.lineno || '?');
-    const b = $('banner');
-    if (b) {
-      b.textContent = '脚本出错：' + (e.message || '未知') + '（行 ' + (e.lineno || '?') + '）';
-      b.classList.remove('hidden');
-    }
+    paintScriptErrorBanner('脚本出错：' + (e.message || '未知') + '（行 ' + (e.lineno || '?') + '）');
   });
 
-  const showBanner = (msg) => {
-    elBanner.textContent = msg;
+  // 横幅统一规则（所有调用同一套，2026-11 收口）：
+  //   · 每个横幅都有 ×，点掉立即隐藏；
+  //   · 默认 3 秒自动消失（info / success / 进度 / 取消类）；
+  //   · 只有三类允许常驻，必须显式传 { sticky: true }：错误/失败、需要用户操作的警告；
+  //     以及带 action 的重试横幅（带 action 且没显式给 autoHide 时自动常驻）；
+  //   · opts: { autoHide, sticky, action: {label, onClick}, kind: 'info'|'success'|'warning'|'error' }
+  //   · 文字、动作按钮、× 是横幅里的兄弟节点，按钮不压字；点按钮只跑 onClick，不关横幅。
+  const BANNER_HIDE_MS = 3000;
+  let bannerTimer = null;
+
+  // 横幅内容可能在别处（全局 error 处理）被直接写 textContent 冲掉，这里按需补回文字节点
+  function bannerTextBox() {
+    let text = elBanner.querySelector('.banner-text');
+    if (text) return text;
+    elBanner.textContent = '';
+    text = document.createElement('span');
+    text.className = 'banner-text';
+    text.id = 'bannerText';
+    elBanner.appendChild(text);
+    return text;
+  }
+
+  // 按钮只属于「这一次」的 action：换提示、自动消失、手动关闭都把它摘掉，
+  // 不能只加 hidden——否则 textContent 里会残留「重试」，DOM 也一直挂着旧按钮。
+  function clearBannerAction() {
+    elBanner.querySelectorAll('.banner-action').forEach((btn) => {
+      btn.onclick = null;
+      btn.remove();
+    });
+  }
+
+  // × 永远在（包括全局脚本异常横幅）：和动作按钮同体系，28px 高、方形，不占文字宽度。
+  // 用函数声明（会提升），全局 error 处理在 showBanner 初始化前也能补出关闭键。
+  function ensureBannerClose() {
+    let btn = elBanner.querySelector('.banner-close');
+    if (btn) return btn;
+    btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'bannerClose';
+    btn.className = 'btn btn-outline banner-close';
+    btn.setAttribute('aria-label', '关闭提示');
+    btn.title = '关闭';
+    btn.textContent = '×';
+    btn.onclick = (e) => {
+      if (e) { e.preventDefault(); e.stopPropagation(); }
+      hideBanner();
+    };
+    elBanner.appendChild(btn);
+    return btn;
+  }
+
+  // 全局脚本异常走同一套横幅：有文字节点、有 ×，并清掉正在倒计时的自动消失（错误必须常驻）。
+  // 函数声明会提升，全局 error 处理在横幅模块初始化前也能用（极早期异常走 catch 的朴素写法）。
+  function paintScriptErrorBanner(text) {
+    const b = $('banner');
+    if (!b) return;
+    try {
+      // 先摘掉上一条横幅的 action（例如「重试」），脚本异常横幅只留文字和 ×
+      clearBannerAction();
+      bannerTextBox().textContent = text;
+      b.classList.remove('kind-info', 'kind-success', 'kind-warning');
+      b.classList.add('kind-error');
+      b.dataset.kind = 'error';
+      b.classList.remove('hidden', 'fade-out');
+      if (bannerTimer) { clearTimeout(bannerTimer); bannerTimer = null; }
+      ensureBannerClose();
+    } catch (_) {
+      b.textContent = text;
+      b.classList.remove('hidden');
+      ensureBannerClose();
+    }
+  }
+
+  const showBanner = (msg, opts = null) => {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const action = o.action && typeof o.action.onClick === 'function' ? o.action : null;
+    // action 默认常驻（除非显式给了 autoHide）；sticky 一律不自动消失
+    const sticky = o.sticky === true || (!!action && o.autoHide == null);
+    const autoHide = sticky ? 0 : (Number(o.autoHide) > 0 ? Number(o.autoHide) : BANNER_HIDE_MS);
+    const kind = o.kind || 'info';
+    // 健康轮询等会重复报同一条：已经显示着就不重建，避免闪、重置计时
+    if (!elBanner.classList.contains('hidden')
+        && !elBanner.classList.contains('fade-out')
+        && bannerTimer === null
+        && !action
+        && bannerTextBox().textContent === msg) {
+      return;
+    }
+    if (bannerTimer) { clearTimeout(bannerTimer); bannerTimer = null; }
+    elBanner.classList.remove('fade-out');
+    bannerTextBox().textContent = msg;
+    elBanner.dataset.kind = kind;
+    elBanner.classList.remove('kind-info', 'kind-success', 'kind-warning', 'kind-error');
+    elBanner.classList.add('kind-' + kind);
+    clearBannerAction();
+    ensureBannerClose();
+    if (action) {
+      // 复用横幅按钮的既有样式（.banner-action 已定高 28 / 字号 12）
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'bannerAction';
+      btn.className = 'btn btn-outline banner-action';
+      btn.textContent = action.label || '重试';
+      // 用 onclick 覆盖，不叠加监听；阻止冒泡，点按钮不算点了横幅
+      btn.onclick = (e) => {
+        if (e) { e.preventDefault(); e.stopPropagation(); }
+        action.onClick();
+      };
+      elBanner.appendChild(btn);
+    }
     elBanner.classList.remove('hidden');
+    if (autoHide > 0) {
+      bannerTimer = setTimeout(() => {
+        bannerTimer = null;
+        elBanner.classList.add('fade-out');
+        bannerTimer = setTimeout(() => {
+          bannerTimer = null;
+          clearBannerAction();
+          elBanner.classList.add('hidden');
+          elBanner.classList.remove('fade-out');
+        }, 300);
+      }, Math.max(0, autoHide - 300));
+    }
   };
-  const hideBanner = () => elBanner.classList.add('hidden');
+  const hideBanner = () => {
+    if (bannerTimer) { clearTimeout(bannerTimer); bannerTimer = null; }
+    clearBannerAction();
+    elBanner.classList.remove('fade-out');
+    elBanner.classList.add('hidden');
+  };
+
+  // 自测钩子（和 __openCourse 同类，只走横幅本身，不碰业务流程）：
+  // __bannerTest('文字', {kind:'error', sticky:true}) 用来验证 × / 自动消失 / 常驻
+  window.__bannerTest = (msg, opts) => {
+    showBanner(String(msg == null ? '' : msg), opts || {});
+    return elBanner.classList.contains('hidden') ? 'hidden' : 'shown';
+  };
 
   const setStatus = (state) => {
     elDot.className = 'dot';
@@ -1167,7 +1454,8 @@
 
   let connAsrOk = false, connNotesOk = false;
   let lastAsrMsg = '', lastNotesMsg = '';
-  let connAsrBad = false, connNotesBad = false;   // 只有 KEY 被拒才算「确定坏」
+  let connAsrBad = false, connNotesBad = false;   // 只有 KEY 被拒 / 本地模型缺失才算「确定坏」
+  let connAsrLocal = true;                        // 最近一次 health 说识别走本地
 
   const CONN_CACHE = 'lecture-transcribe:conn';
 
@@ -1198,7 +1486,7 @@
   function startHealthPolling() {
     if (healthTimer) return;
     healthTimer = setInterval(() => {
-      if (!document.hidden) checkHealth();
+      if (!document.hidden && !serverDown) checkHealth();
     }, HEALTH_INTERVAL);
     document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
@@ -1206,13 +1494,13 @@
     } else if (!running) {
       flashEmotion('05', '02', 1500);         // 回来先苏醒
     }
-      if (!document.hidden) checkHealth();
+      if (!document.hidden && !serverDown) checkHealth();
     });
   }
 
   let healthChecking = false;
   async function checkHealth() {
-    if (healthChecking) return;
+    if (healthChecking || serverDown) return;
     healthChecking = true;
     try {
       await checkHealthOnce();
@@ -1222,8 +1510,9 @@
   }
 
   async function checkHealthOnce() {
+    if (serverDown) return;
     setEmotion('36');                // 联网加载
-    paintConn(elConnAsr, 'checking', '正在检测硅基流动…');
+    paintConn(elConnAsr, 'checking', '正在检测识别服务…');
     paintConn(elConnNotes, 'checking', '正在检测 DeepSeek…');
 
     let data;
@@ -1245,6 +1534,7 @@
 
     const asr = data.asr || {};
     const notes = data.notes || {};
+    connAsrLocal = (asr.mode || '') !== 'cloud';   // local / stream / youdao 的正式稿都在本机
     connAsrOk = !!asr.ok;
     connNotesOk = !!notes.ok;
     connAsrBad = !!asr.definitive && !asr.ok;
@@ -1256,9 +1546,11 @@
     lastAsrMsg = asr.msg || '';
     lastNotesMsg = notes.msg || '';
     paintConn(elConnAsr, connAsrOk ? 'ok' : (connAsrBad ? 'bad' : ''),
-      '硅基流动 · 语音识别 — ' + (asr.msg || '未知'));
+      (connAsrLocal ? '本地识别（离线）' : '硅基流动 · 语音识别') + ' — ' + (asr.msg || '未知'));
     paintConn(elConnNotes, connNotesOk ? 'ok' : (connNotesBad ? 'bad' : ''),
       'DeepSeek · 整理笔记 — ' + (notes.msg || '未知'));
+    // 设置面板里那行模型状态也跟着刷新（本地模式才有意义）
+    if (lastCfg && Object.keys(lastCfg).length) renderAsrState(asr);
 
     applyGate();
     startHealthPolling();
@@ -1275,14 +1567,18 @@
     if (btnMain) {
       btnMain.disabled = false;         // 永远可点：点了会告诉你为什么不能开始
       }
-    if (blocked) setEmotion('20');   // 困惑：KEY 不对
+    if (blocked) setEmotion('20');   // 困惑：KEY 不对 / 本地模型缺失
     if (blocked) {
       const missing = [];
-      if (connAsrBad) missing.push('硅基流动（识别）');
+      if (connAsrBad) missing.push(connAsrLocal ? '本地识别模型' : '硅基流动（识别）');
       if (connNotesBad) missing.push('DeepSeek（整理）');
       const why = connNotesBad ? (lastNotesMsg || '') : (lastAsrMsg || '');
-      showBanner(`${missing.join(' 和 ')} 的 KEY 被拒绝。${why ? why + '。' : ''}`
-        + '到「设置」核对后保存，或点右上角标签重测。');
+      // 本地模型缺失不是「KEY 被拒绝」，措辞要分开，别让人去翻 KEY
+      const head = (connAsrBad && connAsrLocal && !connNotesBad)
+        ? `${missing[0]}不可用。`
+        : `${missing.join(' 和 ')} 的 KEY 被拒绝。`;
+      showBanner(`${head}${why ? why + '。' : ''}`
+        + '到「设置」核对后保存，或点右上角标签重测。', { kind: 'error', sticky: true });
     } else if (gateBlocked) {
       // 只清掉自己报的 KEY 提示，别把「已接回上次记录」这类提示顺手抹掉
       hideBanner();
@@ -1424,12 +1720,17 @@
 
   function syncNotesButton() {
     if (!btnNotes) return;
-    const has = segments.some((s) => (s.text || '').trim().length > 0);
+    const hasTranscript = segments.some((s) => (s.text || '').trim());
+    const has = hasTranscript || annotations.length > 0;
+    const label = has && !hasTranscript ? '保存批注转写稿' : '生成笔记';
+    btnNotes.setAttribute('aria-label', label);
+    const text = btnNotes.querySelector('.notes-label');
+    if (text) text.textContent = label;
     btnNotes.disabled = !has || serviceStopped;
     const wasReady = btnNotes.classList.contains('is-ready');
     btnNotes.classList.toggle('is-ready', has);
     // 从「还不能用」变成「能用」的瞬间，分裂一次
-    if (has && !wasReady) {
+    if (hasTranscript && !wasReady) {
       btnNotes.classList.remove('is-budding');
       void btnNotes.offsetWidth;
       btnNotes.classList.add('is-budding');
@@ -1590,18 +1891,6 @@
     else if (!running && mainState === 'recording') setMainState('idle');
   }
 
-  // 待机的圆球：随机换一次自转速度与方向，像一颗在桌上打转的球
-  let spinTimer = null;
-  function spinIdleBall() {
-    if (!btnMain) return;
-    const dur = (4 + Math.random() * 6).toFixed(1);          // 4–10 秒转一圈
-    const dir = Math.random() < 0.5 ? 'normal' : 'reverse';
-    btnMain.style.setProperty('--spin-dur', dur + 's');
-    btnMain.style.setProperty('--spin-dir', dir);
-    clearTimeout(spinTimer);
-    spinTimer = setTimeout(spinIdleBall, 8000 + Math.random() * 12000);   // 8–20 秒换一次
-  }
-
   function setStatsView(mode) {
     statsView = mode === 'recording' ? 'recording' : 'idle';
     document.body.classList.toggle('is-idle', statsView === 'idle');
@@ -1628,7 +1917,7 @@
     const withText = segments.filter((s) => (s.text || '').trim());
     const chars = withText.reduce((n, s) => n + s.text.trim().length, 0);
     const translated = withText.filter((s) => s.tr).length;
-    const pending = stored.length + inflight + fireQueue.length;
+    const pending = stored.length + inflight + fireQueue.length + deferredUploadCount();
 
     if (statsView === 'recording') {
       const grid = $('kpiGrid');
@@ -1906,9 +2195,114 @@
     row.innerHTML = `<div class="t">${time}</div>`
       + '<div class="body"><span class="spk hidden"></span>'
       + '<div class="x pending">识别中…</div><div class="tr hidden"></div></div>';
-    elTranscript.appendChild(row);
+    const offset = (timeToSec(time) ?? 0) * 1000;
+    const next = Array.from(elTranscript.querySelectorAll('.annotation-row'))
+      .find((item) => Number(item.dataset.offsetMs) >= offset);
+    elTranscript.insertBefore(row, next || null);
     if (followTail) scrollToBottom();
     return { row, x: row.querySelector('.x'), tr: row.querySelector('.tr'), spk: row.querySelector('.spk') };
+  }
+
+  function copyAnnotations(list) {
+    return (Array.isArray(list) ? list : []).filter((item) =>
+      item && typeof item.id === 'string' && item.id.trim() && Number.isSafeInteger(item.offsetMs)
+      && item.offsetMs >= 0 && typeof item.text === 'string' && item.text.trim()
+    ).map(({ id, offsetMs, text }) => ({ id, offsetMs, text }));
+  }
+
+  function hasPageContent() {
+    return annotations.length > 0 || segments.some((s) => (s.text || '').trim());
+  }
+
+  function closeAnnotationEditor(restoreFocus = false) {
+    if (!annotationEdit) return;
+    const { trigger } = annotationEdit;
+    annotationEdit = null;
+    $('annotationEditor').classList.add('hidden');
+    $('annotationText').value = '';
+    $('btnAnnotation').setAttribute('aria-expanded', 'false');
+    if (restoreFocus) (trigger.isConnected ? trigger : $('btnAnnotation')).focus();
+  }
+
+  function resetAnnotations() {
+    closeAnnotationEditor();
+    annotations = [];
+    annotationSessionClosed = false;
+    $('btnAnnotation').disabled = false;
+  }
+
+  function openAnnotationEditor(item, trigger) {
+    if (annotationSessionClosed || mainState === 'busy' || resumeBusy) return;
+    const offsetMs = item ? item.offsetMs : Math.max(0, Math.round((Number(recordedSec) || 0) * 1000));
+    const input = $('annotationText');
+    input.value = item ? item.text : '';
+    annotationEdit = { id: item ? item.id : crypto.randomUUID(), session: sessionId,
+      offsetMs, trigger, originalText: item?.text, initialValue: input.value };
+    $('annotationTime').textContent = fmtClock(offsetMs);
+    $('annotationEditor').classList.remove('hidden');
+    $('btnAnnotation').setAttribute('aria-expanded', 'true');
+    input.focus();
+  }
+
+  function renderAnnotationRows(savedId) {
+    elTranscript.querySelectorAll('.annotation-row').forEach((row) => row.remove());
+    const timeline = Array.from(elTranscript.querySelectorAll('.seg, .shot-row'));
+    annotations.slice().sort((a, b) => a.offsetMs - b.offsetMs).forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'annotation-row';
+      if (item.id === savedId) row.classList.add('annotation-saved');
+      row.dataset.offsetMs = item.offsetMs;
+      const time = document.createElement('time');
+      time.className = 't';
+      time.textContent = fmtClock(item.offsetMs);
+      const body = document.createElement('div');
+      const caption = document.createElement('div');
+      caption.className = 'annotation-caption';
+      caption.textContent = '我的批注';
+      const content = document.createElement('div');
+      content.className = 'annotation-text';
+      content.textContent = item.text;
+      const actions = document.createElement('div');
+      actions.className = 'annotation-actions';
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'ghost annotation-edit';
+      edit.textContent = '编辑';
+      edit.addEventListener('click', () => openAnnotationEditor(item, edit));
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'ghost annotation-delete';
+      remove.textContent = '删除';
+      remove.addEventListener('click', () => {
+        if (mainState === 'busy' || resumeBusy || annotationSessionClosed) return;
+        closeAnnotationEditor();
+        updateAnnotations(annotations.filter((entry) => entry.id !== item.id));
+        $('btnAnnotation').focus();
+      });
+      actions.append(edit, remove);
+      body.append(caption, content, actions);
+      row.append(time, body);
+      const next = timeline.find((block) => (timeToSec(block.dataset.time) ?? 0) * 1000 > item.offsetMs);
+      elTranscript.insertBefore(row, next || null);
+    });
+  }
+
+  function updateAnnotations(next, savedId) {
+    annotations = next;
+    if (!pageTitle) pageTitle = sessionTitle || defaultTitle();
+    if (pageCurated) {
+      try {
+        const done = loadDoneSessions();
+        delete done['s:' + sessionId];
+        localStorage.setItem(DONE_KEY, JSON.stringify(done));
+      } catch (_) {}
+    }
+    pageCurated = false;
+    dirty = true;
+    persistSession();
+    flushDraftSync();
+    renderAnnotationRows(savedId);
+    syncNotesButton();
   }
 
   // 连续的空段落折叠成一行，稿子不被「（本段没听到内容）」刷屏
@@ -1983,8 +2377,17 @@
 
   // ---------------- 声纹：发言人一 / 二 / 三 ----------------
   const CN_NUM = '一二三四五六七八九十';
+  // 以前每收一段就查一次 /api/diarize，段一多就把服务问死。现在：
+  // 30 秒一次、上一发没回就跳过、单次最多等 30 秒（AbortController）。
+  const SPK_POLL_MS = 20000;
+  const SPK_TIMEOUT_MS = 30000;
   let spkLabels = {};
   let spkTimer = null;
+  let spkPollTimer = null;
+  let spkLastAt = 0;
+  let spkInFlight = false;
+  // 声纹总开关：配置默认 false。关闭时一个 /api/diarize 都不发，也不画标签。
+  let diarizeEnabled = false;
 
   function spkName(n) {
     const i = Number(n);
@@ -1993,7 +2396,37 @@
     return '发言人' + i;
   }
 
+  function clearSpeakerMarks() {
+    // 关掉开关/恢复旧会话时，把已经画上去的标签擦干净（DOM 里不留 .spk 文本）
+    segments.forEach((rec) => {
+      if (!rec.spkEl) return;
+      rec.spkEl.textContent = '';
+      rec.spkEl.classList.add('hidden');
+      delete rec.spkEl.dataset.spk;
+    });
+    document.querySelectorAll('#transcript .spk').forEach((el) => {
+      el.textContent = '';
+      el.classList.add('hidden');
+      delete el.dataset.spk;
+    });
+  }
+
+  function setDiarizeEnabled(on) {
+    diarizeEnabled = !!on;
+    if (!diarizeEnabled) {
+      // 立刻停掉轮询和排队中的刷新，别留着空转
+      spkLabels = {};
+      if (spkTimer) { clearTimeout(spkTimer); spkTimer = null; }
+      if (spkPollTimer) { clearInterval(spkPollTimer); spkPollTimer = null; }
+      clearSpeakerMarks();
+      return;
+    }
+    startSpeakerWatch();
+    scheduleSpeakers();          // 打开后马上算一次，下一段也会继续轮询
+  }
+
   function paintSpeakers() {
+    if (!diarizeEnabled) { clearSpeakerMarks(); return; }
     // 同一发言人连续说多段时只在第一段标一次，换人才再标
     let prev = 0;
     segments.forEach((rec) => {
@@ -2017,21 +2450,46 @@
   }
 
   async function refreshSpeakers() {
-    if (!sessionId) return;
+    if (!diarizeEnabled) return;              // 开关关着：不请求 /api/diarize
+    if (!sessionId || spkInFlight || serverDown) return;
+    spkInFlight = true;
+    spkLastAt = Date.now();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, SPK_TIMEOUT_MS);
     try {
-      const res = await fetch('/api/diarize?session=' + encodeURIComponent(sessionId));
+      const res = await fetch('/api/diarize?session=' + encodeURIComponent(sessionId), {
+        signal: ctrl.signal, cache: 'no-store',
+      });
       if (!res.ok) return;
       const data = await res.json();
+      // 请求飞在路上时用户把开关关掉了：结果直接丢弃，别把旧标签又画回来
+      if (!diarizeEnabled) return;
       // 只有一个人说话时标出来反而吵，两个人以上才显示
       if (!data || data.count < 2) return;
       spkLabels = data.labels || {};
       paintSpeakers();
-    } catch (_) {}
+    } catch (_) {
+      // 超时/切走都正常：下一轮再试，不让请求叠着发
+    } finally {
+      clearTimeout(timer);
+      spkInFlight = false;
+    }
   }
 
   function scheduleSpeakers() {
-    clearTimeout(spkTimer);
-    spkTimer = setTimeout(refreshSpeakers, 1200);
+    // 兼容原来的调用点（每段一次），但最多 20 秒查一次；已有一发在飞就跳过
+    if (!diarizeEnabled) return;
+    if (spkTimer || spkInFlight) return;
+    const wait = Math.max(0, SPK_POLL_MS - (Date.now() - spkLastAt));
+    spkTimer = setTimeout(() => { spkTimer = null; refreshSpeakers(); }, wait);
+  }
+
+  function startSpeakerWatch() {
+    if (!diarizeEnabled) return;
+    if (spkPollTimer) return;
+    spkPollTimer = setInterval(() => {
+      if (!document.hidden) refreshSpeakers();
+    }, SPK_POLL_MS);
   }
 
   // 写文字时保住语气表情：直接 textContent= 会把 span.tone 一起冲掉
@@ -2071,7 +2529,7 @@
     if (recoveryBusy && livePendingCount() === 0) {
       recoveryBusy = false;
       showServerAlert('服务已恢复，补传完成', 'recovered');
-      showBanner('服务已恢复，刚才欠的音频补传完了。');
+      showBanner('服务已恢复，刚才欠的音频补传完了。', { kind: 'success' });
       setTimeout(() => { if (!serverDown) hideServerAlert(); }, 2600);
     }
     if (pendingFinish && livePendingCount() === 0) {
@@ -2114,7 +2572,8 @@
       else setEmotion('34');
       if (!item.bannerShown) {
         item.bannerShown = true;
-        showBanner('有一段没传上去，先存在页面里，等服务恢复后自动补传。');
+        showBanner('有一段没传上去，先存在页面里，等服务恢复后自动补传。',
+          { kind: 'warning', sticky: true });
       }
     } else {
       item.state = 'failed';
@@ -2125,7 +2584,8 @@
         rowEl.classList.add('error');
         if (err.status === 401 || err.status === 403 || /(KEY|api key|令牌|认证)/i.test(err.message)) {
           setRowText(rowEl, '识别失败：KEY 不对');
-          showBanner('识别接口的 KEY 有问题。点右上角「设置」核对第一组 KEY 后保存。');
+          showBanner('识别接口的 KEY 有问题。点右上角「设置」核对第一组 KEY 后保存。',
+            { kind: 'error', sticky: true });
         } else {
           setRowText(rowEl, `识别失败：${err.message}`);
         }
@@ -2186,6 +2646,10 @@
       const target = item.segList || segments;
       target.push(rec);
       dirty = true;
+      // 本地 15 秒：这一段已经定稿，交给实时纠错队列；成功后转写行和 rec.text 一起替换
+      if (activeMode === 'local' && liveFixEnabled()) {
+        liveFixEnqueue(rec.seq, text, { rec, rowEl: alive() ? rowEl : null });
+      }
       scheduleSpeakers();
       if (running && Math.random() < 0.12) flashEmotion('10', '16', 1600);
       if (target === segments) persistSession();
@@ -2214,8 +2678,8 @@
       pump();
       afterUploadSettled();
       if (running && !serverDown) {
-        if (fireQueue.length >= BACKLOG_LIMIT) degrade(`排队 ${fireQueue.length} 段`);
-        else if (failStreak >= 3) { setEmotion('21'); degrade(`连续失败 ${failStreak} 次`); }
+        // 单纯排队不再降级：新音频优先识别，积压交给后台补识别
+        if (failStreak >= 3) { setEmotion('21'); degrade(`连续失败 ${failStreak} 次`); }
       }
     }
   }
@@ -2441,42 +2905,210 @@
     updateModeChip();
     elModeChip.classList.add('deferred');
     const why = lastRecogErr ? `：\n${lastRecogErr}` : '';
-    showBanner(`识别跟不上（${reason}${why}）\n已切成「先存盘」：音频照常录、照常保存，服务恢复后会自动补识别，不用手动点。`);
+    showBanner(`识别跟不上（${reason}${why}）\n已切成「先存盘」：继续录音，待上传的音频会自动重试，服务确认存盘后再补识别。`,
+      { kind: 'warning', sticky: true });
     const backlog = fireQueue.filter((it) => it.state === 'queued' || it.state === 'retry');
     backlog.forEach((item) => { removeFromPending(item); storeSegment(item); });
     updateRecoverBtn();
   }
 
-  async function storeSegment(item) {
-    const rowEl = item.node.x;
-    rowEl.classList.remove('error');
-    rowEl.classList.add('pending');
-    setRowText(rowEl, '已存盘，待识别');
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, UPLOAD_TIMEOUT);
-    try {
-      const res = await fetch(`/api/segment?session=${encodeURIComponent(item.session || sessionId)}&seq=${item.seq}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'audio/wav' },
-        body: item.wav,
-        signal: ctrl.signal,
+  // 草稿只存文字。音频先提交到 IndexedDB，再用原会话号/序号上传。
+  async function deferredUploadTransaction(mode, operation) {
+    if (!deferredUploadDb) {
+      deferredUploadDb = new Promise((resolve, reject) => {
+        const req = indexedDB.open('lecture-transcribe:deferred-audio', 1);
+        req.onupgradeneeded = () => req.result.createObjectStore('pending', { keyPath: 'key' });
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => reject(new Error('浏览器音频暂存被阻塞'));
+      }).catch((err) => {
+        deferredUploadDb = null;
+        throw err;
       });
-      const data = await res.json().catch(() => ({ error: '返回内容无法解析' }));
-      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
-      stored.push(item);
-      if (mode === 'deferred' && !serverDown && !autoRecoverNextAt) {
-        autoRecoverNextAt = Date.now() + AUTO_RECOVER_GRACE_MS;
-      }
-      updateRecoverBtn();
-      updateModeChip();
-      updateStats();
-    } catch (err) {
-      rowEl.classList.remove('pending');
-      rowEl.classList.add('error');
-      setRowText(rowEl, `音频没存下来：${err.message}`);
-    } finally {
-      clearTimeout(timer);
     }
+    const db = await deferredUploadDb;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('pending', mode);
+      const req = operation(tx.objectStore('pending'));
+      tx.oncomplete = () => resolve(req.result);
+      tx.onabort = () => reject(tx.error || new Error('浏览器音频暂存失败'));
+    });
+  }
+
+  function deferredUploadCount() {
+    return Array.from(deferredUploads.values())
+      .filter(({item}) => item.session === sessionId && !item.finishQueue).length;
+  }
+
+  function enqueueDeferredUpload(key, item, persisted = false) {
+    let confirm;
+    const confirmed = new Promise((resolve) => { confirm = resolve; });
+    const entry = { key, item, persisted, confirmed, confirm, busy: false };
+    item.deferredKey = key;
+    deferredUploads.set(key, entry);
+    const rowEl = item.node && item.node.x;
+    if (rowEl) {
+      rowEl.classList.remove('error');
+      rowEl.classList.add('pending');
+      setRowText(rowEl, '待上传 · 等待存盘确认');
+    }
+    return entry;
+  }
+
+  function storeSegment(item) {
+    const key = item.session + ':' + item.seq;
+    if (deferredUploads.has(key) || confirmedDeferred.has(key)) {
+      const existing = deferredUploads.get(key);
+      if (!existing || existing.item.node !== item.node) item.node?.row.remove();
+      return;
+    }
+    item.queuedAt = Date.now();
+    const entry = enqueueDeferredUpload(key, item);
+    updateModeChip();
+    updateStats();
+    uploadDeferredSegment(entry);
+  }
+
+  async function uploadDeferredSegment(entry) {
+    if (entry.busy) return;
+    entry.busy = true;
+    const { key, item } = entry;
+    const { session, seq, wav, at, timeLabel, title, sessionBaseAt, recordedSec, queuedAt } = item;
+    const metadata = { key, session, seq, at, timeLabel, title, sessionBaseAt, recordedSec, queuedAt };
+    const rowEl = item.node && item.node.x;
+    try {
+      if (!entry.persisted) {
+        try {
+          await deferredUploadTransaction('readwrite', (db) => db.put({
+            ...metadata, wav,
+          }));
+          entry.persisted = true;
+        } catch (_) { /* 仍尝试服务端存盘，失败时保留内存里的 WAV */ }
+      }
+      if (serverDown) {
+        setRowText(rowEl, entry.persisted ? '待上传 · 已暂存在浏览器'
+          : '待上传 · 浏览器暂存失败，请勿关闭页面');
+        return;
+      }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), UPLOAD_TIMEOUT);
+      try {
+        const res = await fetch(`/api/segment?session=${encodeURIComponent(session)}&seq=${seq}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'audio/wav' },
+          body: wav,
+          signal: ctrl.signal,
+        });
+        const data = await res.json();
+        if (!res.ok || !data || data.error || typeof data.path !== 'string' || !data.path.trim()) {
+          throw new Error(data?.error || `HTTP ${res.status} · 未确认存盘`);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+      // 用确认记录替换待传 WAV。索引写不进去时，服务端的确认仍然有效。
+      try {
+        await deferredUploadTransaction('readwrite', (db) => db.put({ ...metadata, acknowledged: true }));
+      } catch (_) {
+        showBanner('服务已确认存盘，浏览器未能保存补识别索引。请等本节保存完成后再刷新或关闭页面。',
+          { kind: 'warning', sticky: true });
+      }
+    } catch (_) {
+      setRowText(rowEl, entry.persisted ? '待上传 · 已暂存在浏览器，稍后重试'
+        : '待上传 · 浏览器暂存失败，请勿关闭页面');
+      if (!deferredUploadTimer) {
+        deferredUploadTimer = setTimeout(retryDeferredUploads, 2500);
+      }
+      return;
+    } finally {
+      entry.busy = false;
+    }
+
+    confirmedDeferred.set(key, item);
+    deferredUploads.delete(key);
+    item.wav = null;
+    if (item.finishQueue) {
+      item.finishQueue.push(item);
+      delete item.finishQueue;
+    } else {
+      attachConfirmedDeferred(item);
+    }
+    entry.confirm();
+    updateRecoverBtn();
+    updateModeChip();
+    updateStats();
+  }
+
+  function retryDeferredUploads() {
+    clearTimeout(deferredUploadTimer);
+    deferredUploadTimer = null;
+    deferredUploads.forEach(uploadDeferredSegment);
+  }
+
+  function attachConfirmedDeferred(item) {
+    if (!item || item.session !== sessionId || item.finishing || stored.includes(item)) return;
+    if (segments.some((seg) => Number(seg.seq) === item.seq)) {
+      removeDeferredReceipt(item);
+      return;
+    }
+    seqNo = Math.max(seqNo, item.seq);
+    recordedSec = Math.max(recordedSec, item.recordedSec);
+    if (!item.node?.row.isConnected) {
+      item.node = addSegmentRow(item.timeLabel);
+      placeRowByTime(item.node, item.timeLabel);
+    }
+    item.node.x.classList.add('pending');
+    setRowText(item.node.x, '已存盘，待识别');
+    stored.push(item);
+    if (!autoRecoverNextAt) autoRecoverNextAt = Date.now() + AUTO_RECOVER_GRACE_MS;
+  }
+
+  async function removeDeferredReceipt(item) {
+    const key = item.deferredKey;
+    if (!key) return;
+    try {
+      await deferredUploadTransaction('readwrite', (db) => db.delete(key));
+      confirmedDeferred.set(key, null);  // 本页面仍要拦截同段的重复入队
+    } catch (_) { /* 索引清理失败不改变已经保存的结果 */ }
+  }
+
+  async function restoreDeferredUploads() {
+    let items;
+    try {
+      items = await deferredUploadTransaction('readonly', (db) => db.getAll());
+    } catch (_) {
+      return;
+    }
+    if (!items.length) return;
+    if (!segments.length && !pageTitle) {
+      const latest = items.reduce((last, item) => item.queuedAt >= last.queuedAt ? item : last);
+      sessionId = latest.session;
+      sessionBaseAt = latest.sessionBaseAt;
+      pageTitle = latest.title;
+      pageCurated = false;
+      const titleEl = $('txTitle');
+      if (titleEl && pageTitle) titleEl.textContent = pageTitle;
+    }
+    items.sort((a, b) => a.seq - b.seq).forEach((item) => {
+      if (item.acknowledged) {
+        item.deferredKey = item.key;
+        confirmedDeferred.set(item.key, item);
+        attachConfirmedDeferred(item);
+        if (item.session === sessionId && stored.length) mode = 'deferred';
+        return;
+      }
+      if (item.session === sessionId) {
+        seqNo = Math.max(seqNo, item.seq);
+        recordedSec = Math.max(recordedSec, item.recordedSec);
+        item.node = addSegmentRow(item.timeLabel);
+        placeRowByTime(item.node, item.timeLabel);
+        mode = 'deferred';
+      }
+      enqueueDeferredUpload(item.key, item, true);
+    });
+    updateModeChip();
+    updateStats();
+    retryDeferredUploads();
   }
 
   // 状态灯：实时识别 / 排队 / 先存盘 / 补识别中，一眼看出管道在哪一步
@@ -2488,7 +3120,9 @@
 
     if (recoverBusy) {
       el.classList.add('busy');
-      el.textContent = autoRecovering ? '自动补识别中…' : '补识别中…';
+      el.textContent = autoRecovering
+        ? `自动补识别中…（并发 ${recoverConcurrency}）`
+        : `补识别中…（并发 ${recoverConcurrency}）`;
       return;
     }
     if (serverDown) {
@@ -2499,9 +3133,11 @@
     if (mode === 'deferred') {
       el.classList.add('warn');
       if (autoRecoverFails) el.classList.add('busy');
+      const uploading = deferredUploadCount();
       el.textContent = stored.length
         ? `先存盘 · 待识别 ${stored.length}` + (autoRecoverFails ? ' · 自动重试中' : ' · 自动补识别中')
-        : '先存盘 · 待补识别';
+        : '先存盘';
+      if (uploading) el.textContent += ` · 待上传 ${uploading}`;
       return;
     }
     if (running && paused) {
@@ -2544,8 +3180,11 @@
       return;
     }
     reveal(btnRecover);
-    btnRecover.textContent = autoRecovering ? '自动补识别中…' : `补识别 ${stored.length} 段`;
+    btnRecover.textContent = autoRecovering
+      ? `自动补识别中…（并发 ${recoverConcurrency}）`
+      : `补识别 ${stored.length} 段（并发 ${recoverConcurrency}）`;
     btnRecover.disabled = recoverBusy;
+    if (btnOrphans) btnOrphans.disabled = recoverBusy;
   }
 
   function recoverFailureText(waitMs) {
@@ -2555,88 +3194,222 @@
   }
 
   function showRecoverFailure(waitMs) {
-    showBanner(recoverFailureText(waitMs));
+    showBanner(recoverFailureText(waitMs), { kind: 'warning', sticky: true });
     elSegInfo.textContent = `补识别失败，待识别 ${stored.length} 段`;
     setEmotion('34');
   }
 
-  // 依序把存盘的片段补识别回来；返回 true=本轮没有失败（可能仍有新存进来的）
+  // 把补回来的记录按 at/seq 插到正确位置（并发乱序时也保持时间轴）
+  function insertSegmentSorted(rec) {
+    const at = Number(rec.at) || 0;
+    const seq = Number(rec.seq) || 0;
+    const idx = segments.findIndex((s) => {
+      const sa = Number(s.at) || 0;
+      if (sa !== at) return sa > at;
+      return (Number(s.seq) || 0) > seq;
+    });
+    if (idx < 0) segments.push(rec);
+    else segments.splice(idx, 0, rec);
+  }
+
+  // 实时优先：补识别在 inflight===0 且没有实时排队时才占并发位
+  function waitForRealtimeIdle() {
+    return new Promise((resolve) => {
+      const check = () => {
+        if (inflight === 0 && livePendingCount() === 0) resolve();
+        else setTimeout(check, 120);
+      };
+      check();
+    });
+  }
+
+  const PERMANENT_HTTP = new Set([400, 401, 403, 404, 413, 415, 422]);
+  const TRANSIENT_HTTP = new Set([408, 425, 429]);
+
+  // 只有明确的“坏文件/鉴权/不存在”才算永久；限流、超时、5xx、网络抖动一律可重试。
+  // 默认也按临时处理：宁可多试一次，不静默丢段。
+  function recoverErrIsPermanent(msg, status) {
+    const code = Number(status) || 0;
+    if (code >= 500 || TRANSIENT_HTTP.has(code)) return false;
+    if (PERMANENT_HTTP.has(code)) return true;
+    const s = String(msg || '');
+    const hit = /HTTP\s*(\d{3})/i.exec(s) || /(?:状态码|status(?:\s*code)?)\D{0,4}(\d{3})/i.exec(s);
+    if (hit) {
+      const c = Number(hit[1]);
+      if (c >= 500 || TRANSIENT_HTTP.has(c)) return false;
+      if (PERMANENT_HTTP.has(c)) return true;
+    }
+    if (/timeout|timed out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|network|fetch failed|网络|超时|重置|断开/i.test(s)) return false;
+    if (/invalid|empty|corrupt|损坏|空音频/i.test(s)) return true;
+    return false;
+  }
+
+  async function recoverOne(item) {
+    const rowEl = item.node && item.node.x;
+    if (!rowEl) return { ok: false, permanent: true, err: '缺少页面行' };
+    recoverInflight += 1;
+    setRowText(rowEl, '识别中…');
+    try {
+      const data = await localJson('/api/transcribe-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session: item.session || sessionId, seq: item.seq, lang: currentLang }),
+      }, 65000);
+      const text = (data.text || '').trim();
+      rowEl.classList.remove('pending', 'error');
+      if (text) setRowText(rowEl, text);
+      else foldSilence(rowEl, item.timeLabel);
+      maybeTagTone(rowEl, null, text, item.seq);
+      const rec = {
+        seq: item.seq, at: item.at, time: item.timeLabel, text, tr: '',
+        trEl: item.node.tr, spkEl: item.node.spk, translated: false,
+      };
+      insertSegmentSorted(rec);
+      if (running && Math.random() < 0.12) flashEmotion('10', '16', 1600);
+      enqueueTranslate(rec);
+      if (persistSession()) await removeDeferredReceipt(item);
+      return { ok: true, text };
+    } catch (err) {
+      const msg = String((err && err.message) || err).slice(0, 120);
+      lastRecoverErr = msg;
+      rowEl.classList.remove('pending');
+      rowEl.classList.add('error');
+      item.failCount = (item.failCount || 0) + 1;
+      const permanent = recoverErrIsPermanent(msg, err && err.status);
+      reportClientError('recover', err,
+        `seq=${item.seq} time=${item.timeLabel} permanent=${permanent} fail=${item.failCount}`);
+      if (permanent) {
+        setRowText(rowEl, `识别失败（已跳过）：${msg}`);
+      } else {
+        setRowText(rowEl, `补识别失败：${msg}`);
+      }
+      return { ok: false, permanent, err: msg };
+    } finally {
+      recoverInflight = Math.max(0, recoverInflight - 1);
+    }
+  }
+
+  // 并发补识别：返回 true=本轮没有失败（可能仍有新存进来的）
   async function recoverStored(opts = {}) {
     if (recoverBusy || !stored.length) return false;
     recoverBusy = true;
     autoRecovering = !!opts.auto;
+    // 补识别只处理存盘积压；新录音必须立刻回到实时识别，否则越补越积
+    if (mode === 'deferred' && !serverDown) {
+      mode = 'live';
+      failStreak = 0;
+      lastRecogErr = '';
+      updateModeChip();
+    }
     btnRecover.disabled = true;
     const total = stored.length;      // 只吃这一轮开始时的数量，期间新存的下轮再补
+    const batch = stored.splice(0, total);
+    batch.forEach((it, i) => { it.__rIdx = i; });
+    const remaining = new Map(batch.map((it) => [it, it]));
     let done = 0;
+    let skipped = 0;
     let ok = true;
+    let transient = null;
+    let cursor = 0;
+    const workers = Math.max(1, Math.min(recoverConcurrency, batch.length));
+    const updateProgress = () => {
+      const txt = `补识别中 ${done}/${total}（并发 ${recoverConcurrency}）`;
+      btnRecover.textContent = txt;
+      elSegInfo.textContent = txt;
+    };
     setEmotion('40');
     updateModeChip();
     updateRecoverBtn();
-    for (let i = 0; i < total && stored.length; i += 1) {
-      const item = stored.shift();
-      const rowEl = item.node.x;
-      btnRecover.textContent = `补识别中 ${done}/${total}`;
-      elSegInfo.textContent = `补识别 ${done}/${total}`;
-      setRowText(rowEl, '识别中…');
-      try {
-        const data = await localJson('/api/transcribe-file', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ session: item.session || sessionId, seq: item.seq, lang: currentLang }),
-        }, 65000);
-        const text = (data.text || '').trim();
-        rowEl.classList.remove('pending');
-        if (text) setRowText(rowEl, text);
-        else foldSilence(rowEl, item.timeLabel);
-        maybeTagTone(rowEl, null, text, item.seq);
-        const rec = {
-          seq: item.seq, at: item.at, time: item.timeLabel, text, tr: '',
-          trEl: item.node.tr, spkEl: item.node.spk, translated: false,
-        };
-        segments.push(rec);
-        if (running && Math.random() < 0.12) flashEmotion('10', '16', 1600);
-        enqueueTranslate(rec);
-        persistSession();
-        done++;
-        updateStats();
-      } catch (err) {
-        lastRecoverErr = String((err && err.message) || err).slice(0, 120);
-        rowEl.classList.remove('pending');
-        rowEl.classList.add('error');
-        setRowText(rowEl, `补识别失败：${lastRecoverErr}`);
-        stored.unshift(item);          // 没补成就留着，别悄悄丢
+    updateProgress();
+
+    const lane = async () => {
+      while (!transient && cursor < batch.length) {
+        if (inflight > 0 || livePendingCount() > 0) {
+          await waitForRealtimeIdle();
+          continue;
+        }
+        const item = batch[cursor++];
+        if (!remaining.has(item)) continue;
+        updateProgress();
+        const res = await recoverOne(item);
+        if (res.ok) {
+          remaining.delete(item);
+          done += 1;
+          updateStats();
+          continue;
+        }
+        if (res.permanent) {
+          // 坏文件/空音频：跳过，继续后面的，不卡住整批
+          remaining.delete(item);
+          skipped += 1;
+          ok = false;
+          continue;
+        }
+        // 超时/10054/429/400 等：本轮不再开新请求，立刻降到 1 并发
+        if (!transient) {
+          recoverConcurrency = 1;
+          recoverSuccessRounds = 0;
+          showBanner(`补识别失败，已降到 1 并发：${res.err}`, { kind: 'error', sticky: true });
+        }
+        transient = item;
         ok = false;
         break;
       }
+    };
+
+    await Promise.all(Array.from({ length: workers }, () => lane()));
+
+    if (transient) {
+      // 没做完的按原顺序放回队首（含失败那段），等下一轮
+      const left = [...remaining.values()].sort((a, b) => a.__rIdx - b.__rIdx);
+      stored.unshift(...left);
     }
+    batch.forEach((it) => { delete it.__rIdx; });
+
     recoverBusy = false;
     autoRecovering = false;
     btnRecover.disabled = false;
+    if (!stored.length) {
+      // 这一批处理完了（即使跳过了坏段）：必须回实时，不能停在 deferred 假装还有积压
+      mode = 'live';
+      failStreak = 0;               // 旧的连续失败计数不能带到恢复后，否则一次抖动又降级
+      lastRecogErr = '';
+      autoRecoverFails = 0;
+      autoRecoverNextAt = 0;
+      setEmotion('19');
+      if (skipped > 0) {
+        showBanner(`已补识别 ${done} 段，跳过 ${skipped} 段坏音频（见对应行），实时识别恢复。`,
+          { kind: 'warning', sticky: true });
+      } else if (ok) {
+        if (opts.auto) showBanner(`已自动补识别 ${done} 段，实时识别恢复。`, { kind: 'success' });
+        else if (!opts.orphan) showBanner(`补识别完成（${done} 段），已回到实时识别。`, { kind: 'success' });
+      }
+    } else if (ok) {
+      // 补识别期间又存了新片段：保持实时识别，过 1.5 秒再补下一轮
+      mode = 'live';
+      autoRecoverNextAt = Date.now() + 1500;
+    } else {
+      mode = 'deferred';              // 失败且还有积压：绝不假装回到 live
+    }
     if (ok) {
       lastRecoverErr = '';
-      if (!stored.length) {
-        mode = 'live';                // 补完了，实时识别回来
-        failStreak = 0;               // 旧的连续失败计数不能带到恢复后，否则一次抖动又降级
-        lastRecogErr = '';
-        autoRecoverFails = 0;
-        autoRecoverNextAt = 0;
-        setEmotion('19');
-        if (opts.auto) showBanner(`已自动补识别 ${done} 段，实时识别恢复。`);
-        else showBanner(`补识别完成（${done} 段），已回到实时识别。`);
-      } else {
-        // 补识别期间又存了新片段：继续 deferred，马上再补一轮
-        mode = 'deferred';
-        autoRecoverNextAt = Date.now() + 1500;
+      // 连续 2 轮全成功再升一级；失败时上面已降回 1
+      recoverSuccessRounds += 1;
+      if (recoverSuccessRounds >= 2 && recoverConcurrency < RECOVER_MAX_CONCURRENCY) {
+        recoverConcurrency += 1;
+        recoverSuccessRounds = 0;
+        showBanner(`补识别连续成功，并发升到 ${recoverConcurrency}。`, { kind: 'success' });
       }
-    } else {
-      mode = 'deferred';              // 失败绝不假装回到 live
     }
     updateModeChip();
     updateRecoverBtn();
     elSegInfo.textContent = stored.length
       ? `已转写 ${segments.length} 段 · 待补识别 ${stored.length}`
       : `已转写 ${segments.length} 段`;
-    recoverLog.push({ at: Date.now(), auto: !!opts.auto, before: total, done, ok, left: stored.length, err: lastRecoverErr });
+    recoverLog.push({
+      at: Date.now(), auto: !!opts.auto, before: total, done, skipped, ok,
+      left: stored.length, concurrency: recoverConcurrency, err: lastRecoverErr,
+    });
     if (recoverLog.length > 20) recoverLog.shift();
     updateStats();
     return ok;
@@ -2645,7 +3418,7 @@
   // 自动补识别：服务连续正常 ≥10 秒、有存盘、空闲时才跑；同一时间只跑一个
   function autoRecoverReady() {
     if (autoRecovering || recoverBusy || serverDown) return false;
-    if (mode !== 'deferred' || !stored.length) return false;
+    if (!stored.length) return false;
     if (!serverOkSince || Date.now() - serverOkSince < AUTO_RECOVER_GRACE_MS) return false;
     return Date.now() >= autoRecoverNextAt;
   }
@@ -2661,11 +3434,15 @@
       autoRecoverFails = 0;
       if (mode === 'live') autoRecoverNextAt = 0;
       else autoRecoverNextAt = Date.now() + 1500;   // 期间又存了新的，马上再补一轮
-    } else {
+    } else if (stored.length) {
       autoRecoverFails += 1;
       const wait = autoRecoverFails <= 1 ? 10000 : 30000;
       autoRecoverNextAt = Date.now() + wait;
       showRecoverFailure(wait);
+    } else {
+      // 只剩永久坏段被跳过、队列已空：不要用“X 秒后重试”覆盖掉跳过提示
+      autoRecoverFails = 0;
+      autoRecoverNextAt = 0;
     }
     updateModeChip();
     updateRecoverBtn();
@@ -2678,6 +3455,182 @@
       if (document.hidden) return;
       autoRecoverTick();
     }, 2000);
+  }
+
+  // ------------------------------------------------------------ 孤儿音频找回
+  function sidStartMs(sid) {
+    const m = /^S(\d{10,})$/.exec(String(sid || ''));
+    return m ? Number(m[1]) : 0;
+  }
+
+  function orphanTitle(startMs) {
+    const d = new Date(startMs || Date.now());
+    return `课堂记录 ${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+
+  function placeRowByTime(node, timeLabel) {
+    const row = node && node.row;
+    const target = timeToSec(timeLabel);
+    if (!row || target === null) return;
+    let next = null;
+    elTranscript.querySelectorAll('.seg, .annotation-row').forEach((el) => {
+      if (next || el === row) return;
+      const sec = el.dataset.offsetMs === undefined ? timeToSec(el.dataset.time || '') : Number(el.dataset.offsetMs) / 1000;
+      if (sec !== null && sec > target) next = el;
+    });
+    if (next) elTranscript.insertBefore(row, next);
+  }
+
+  async function saveRecoveredTranscript(title) {
+    const usable = segments.filter((s) => (s.text || '').trim())
+      .slice().sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0)
+        || (Number(a.seq) || 0) - (Number(b.seq) || 0));
+    if (!usable.length && !annotations.length) return '';
+    const maxAt = Math.max(...usable.map((s) => Number(s.at) || 0), sessionBaseAt || 0);
+    const duration = fmtClock(Math.max(0, maxAt - (sessionBaseAt || maxAt)));
+    const res = await fetch('/api/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title,
+        duration,
+        session: sessionId,
+        annotations,
+        segments: usable.map((s) => ({
+          time: s.time, text: s.text, tr: s.tr || '',
+          spk: spkLabels[String(s.seq)] || Number(s.spk) || 0,
+        })),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.path) throw new Error(data.error || `HTTP ${res.status}`);
+    dirty = false;
+    elSaved.textContent = `已保存：${data.path}`;
+    elSaved.classList.remove('hidden');
+    elFoot.textContent = notesReady
+      ? '转写稿已存好，接着整理讲稿和笔记…'
+      : '转写稿已存到工作区。';
+    syncNotesButton();
+    updateStats();
+    renderDraftBar();
+    return data.path;
+  }
+
+  async function importOrphans(files, sid, startMs) {
+    const title = orphanTitle(startMs);
+    if ((segments.length || annotations.length) && String(sessionId) !== String(sid)) {
+      showBanner('当前页面已经是另一节课了。先结束并保存这一节，再点「找回未识别的音频」。',
+        { kind: 'warning', sticky: true });
+      return;
+    }
+    if (!segments.length && !annotations.length) {
+      resetAnnotations();
+      sessionId = sid;
+      sessionBaseAt = startMs || Date.now();
+      recordedSec = 0;
+      seqNo = 0;
+      pageCurated = false;
+      pageTitle = title;
+      sessionTitle = title;
+      const t = $('txTitle');
+      if (t) t.textContent = title;
+      elTranscript.innerHTML = '';
+      const wrap = document.querySelector('.transcript-wrap');
+      if (wrap) wrap.classList.add('restored');
+    } else if (!sessionBaseAt) {
+      sessionBaseAt = startMs || Date.now();
+    }
+    if (!pageTitle) {
+      pageTitle = title;
+      const t = $('txTitle');
+      if (t) t.textContent = title;
+    }
+    const sorted = files.slice().sort((a, b) =>
+      (Number(a.offsetSec) || 0) - (Number(b.offsetSec) || 0)
+      || (Number(a.seq) || 0) - (Number(b.seq) || 0));
+    const before = segments.length;
+    const items = [];
+    sorted.forEach((f) => {
+      const off = Math.max(0, Number(f.offsetSec) || 0);
+      const timeLabel = fmtClock(off * 1000);
+      const at = (startMs || sessionBaseAt) + off * 1000;
+      const node = addSegmentRow(timeLabel);
+      placeRowByTime(node, timeLabel);
+      items.push({ seq: Number(f.seq), at, timeLabel, node, session: sid, title });
+    });
+    stored.push(...items);
+    recordedSec = Math.max(recordedSec, ...sorted.map((f) =>
+      Math.max(0, Number(f.offsetSec) || 0) + 6));
+    seqNo = Math.max(seqNo, ...items.map((it) => Number(it.seq) || 0));
+    if (!sessionBaseAt) sessionBaseAt = startMs || Date.now();
+    updateModeChip();
+    updateRecoverBtn();
+    updateStats();
+    showBanner(`正在补 ${items.length} 段（来自之前刷新前的录音）…`, { kind: 'info' });
+    setEmotion('40');
+    const logBefore = recoverLog.length;
+    const ok = await recoverStored({ orphan: true });
+    const lastRound = recoverLog.length > logBefore ? recoverLog[recoverLog.length - 1] : {};
+    const skippedN = Number(lastRound.skipped) || 0;
+    if (!ok && stored.length) {
+      // 孤儿找回失败也和自动补识别共用 10s→30s 退避，别立刻重打上游
+      autoRecoverFails = Math.max(1, autoRecoverFails);
+      const wait = autoRecoverFails <= 1 ? 10000 : 30000;
+      autoRecoverNextAt = Date.now() + wait;
+    }
+    const added = segments.length - before;
+    if (added > 0) {
+      try {
+        const path = await saveRecoveredTranscript(pageTitle || title);
+        const skipNote = skippedN ? `，跳过 ${skippedN} 段坏音频（见对应行）` : '';
+        showBanner(`已补回 ${added} 段（来自之前刷新前的录音）${skipNote}，转写稿已保存：${path}`,
+          { kind: 'success' });
+      } catch (err) {
+        showBanner(`已补回 ${added} 段，但转写稿保存失败：${String(err.message || err).slice(0, 120)}`,
+          { kind: 'error', sticky: true });
+      }
+    } else if (stored.length) {
+      showBanner(`补识别没有成功，${stored.length} 段还在队列里，稍后会自动重试。`,
+        { kind: 'warning', sticky: true });
+    } else if (skippedN) {
+      showBanner(`已跳过 ${skippedN} 段坏音频（见对应行），没有可补回的文字。`,
+        { kind: 'warning', sticky: true });
+    } else {
+      showBanner('没有找到可补回的文字。', { kind: 'info' });
+    }
+    updateModeChip();
+    updateRecoverBtn();
+    updateStats();
+    syncNotesButton();
+    renderDraftBar();
+    return added;
+  }
+
+  async function findOrphans() {
+    if (recoverBusy) return;
+    const sid = sessionId;
+    let data;
+    try {
+      data = await localJson('/api/orphans?session=' + encodeURIComponent(sid), {}, 10000);
+    } catch (err) {
+      showBanner(`找不到未识别的音频：${String(err.message || err).slice(0, 120)}。`
+        + '如果页面刚刷新过，请确认本地服务已是最新版本。', { kind: 'error', sticky: true });
+      return;
+    }
+    const files = (data && Array.isArray(data.files) ? data.files : [])
+      .filter((f) => f && Number(f.seq));
+    if (!files.length) {
+      showBanner('没有找到未识别的音频（下一段录音会再试）。', { kind: 'info' });
+      return;
+    }
+    const startMs = Number(data.startMs) || sidStartMs(sid) || Date.now();
+    const estSec = files.reduce((n, f) => n + (Number(f.size) || 0) / 32000, 0);
+    const mins = Math.max(1, Math.round(estSec / 60));
+    const ok = window.confirm(
+      `找到 ${files.length} 段未识别的音频，预计 ${mins} 分钟。\n`
+      + '现在补识别并按录音时间插回当前转写吗？');
+    if (!ok) return;
+    await importOrphans(files, sid, startMs);
   }
 
   function drain(timeoutMs = 25000) {
@@ -2740,11 +3693,101 @@
 
   // ------------------------------------------------------------ 采集
 
+  // 录音期间别让电脑待机：页面可见时申请 Screen Wake Lock，停止录音时释放。
+  // 页面切后台时浏览器可能自动释放锁，回到前台再补申请；拿不到就静默降级
+  // （服务端还会根据最近 60 秒有没有音频请求做 SetThreadExecutionState 兜底）。
+  let wakeLock = null;
+  let wakeLockWanted = false;
+
+  async function acquireWakeLock(reason) {
+    wakeLockWanted = true;
+    if (!navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') {
+      reportClientError('wakelock', new Error('浏览器不支持 Screen Wake Lock'), `reason=${reason}`);
+      return;
+    }
+    if (wakeLock && !wakeLock.released) return;
+    try {
+      const lock = await navigator.wakeLock.request('screen');
+      if (!wakeLockWanted) {          // 等锁期间已经停止录音：立刻还回去
+        try { lock.release(); } catch (_) {}
+        return;
+      }
+      wakeLock = lock;
+      lock.addEventListener('release', () => {
+        if (wakeLock === lock) wakeLock = null;
+      });
+    } catch (err) {
+      wakeLock = null;
+      reportClientError('wakelock', err, `reason=${reason}`);
+    }
+  }
+
+  function releaseWakeLock() {
+    wakeLockWanted = false;
+    const lock = wakeLock;
+    wakeLock = null;
+    try { lock && lock.release && lock.release(); } catch (_) {}
+  }
+
+  // 显式告诉服务端「正在录音」：服务端据此持有 SetThreadExecutionState，
+  // 5 秒一次心跳；停止/暂停发 on=0，页面关闭用 sendBeacon 兜底。
+  // 这样即使长时间静音、一个 /api/segment 都没有，服务端也不会放开系统待机。
+  let recordHeartbeatTimer = null;
+
+  function sendRecordState(on, beacon) {
+    try {
+      const url = '/api/record?on=' + (on ? '1' : '0');
+      if (beacon && navigator.sendBeacon) {
+        navigator.sendBeacon(url, '');
+        return;
+      }
+      fetch(url, { method: 'POST', body: '1', keepalive: !!beacon }).catch(() => {});
+    } catch (_) {}
+  }
+
+  function startRecordHeartbeat() {
+    if (recordHeartbeatTimer) clearInterval(recordHeartbeatTimer);
+    sendRecordState(true, false);
+    recordHeartbeatTimer = setInterval(() => sendRecordState(true, false), 5000);
+  }
+
+  function stopRecordHeartbeat(beacon) {
+    if (recordHeartbeatTimer) {
+      clearInterval(recordHeartbeatTimer);
+      recordHeartbeatTimer = null;
+    }
+    sendRecordState(false, !!beacon);
+  }
+
+  window.addEventListener('pagehide', (event) => {
+    // 进 bfcache 不是关窗：页面可能原样回来，录音和服务都不该被当成结束。
+    if (event.persisted !== false) return;
+    if (running) {
+      // 录音中关窗：beforeunload 提示可能被浏览器抑制，无法确认用户是否真要关，
+      // 所以这里只让服务端释放「录音中」的持有，不发停止请求；
+      // 录音本身随页面消失而中断，服务继续运行，可重新打开接着录。
+      stopRecordHeartbeat(true);
+      return;
+    }
+    // 确认不是 bfcache 的关页才通知服务端（服务端 1.5 秒宽限，刷新会被新页面请求撤销）。
+    try {
+      if (navigator.sendBeacon) navigator.sendBeacon('/api/client-closed', JSON.stringify({ intent: 'stop' }));
+    } catch (_) {}
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && wakeLockWanted && running) {
+      acquireWakeLock('visible');
+    }
+  });
+
   async function start(opts = {}) {
+    await deferredUploadsReady;
     const resume = opts.resume === true;
     if (running || startPending) { return; }
     if (serviceStopped) {
-      showBanner('服务已停止，等它重新起来（重新打开软件）后再开始。');
+      showBanner('服务已停止，等它重新起来（重新打开软件）后再开始。',
+        { kind: 'error', sticky: true });
       return;
     }
     if (!sessionTitle) {
@@ -2755,12 +3798,13 @@
 
     // 新开一节：上一段还没保存就先把转写稿存下来，存不了就不清屏。
     // 续录时绝对不能走这里——内容要原样留着。
-    if (!resume && dirty && segments.some((x) => (x.text || '').trim())) {
+    if (!resume && !annotationSessionClosed && dirty && hasPageContent()) {
       setModeText('先保存上一段…', 'busy');
       const ok = await saveSession();
       if (!ok) {
         setModeText('上一段没保存', 'warn');
-        showBanner('刚才那节课还没保存成功，先别开始新的；确认服务正常后点「生成」或在「处理」里重试。');
+        showBanner('刚才那节课还没保存成功，先别开始新的；确认服务正常后点「生成」或在「处理」里重试。',
+          { kind: 'warning', sticky: true });
         return;
       }
     }
@@ -2775,13 +3819,15 @@
 
     if (connAsrBad || connNotesBad) {
       setModeText('KEY 被拒绝', 'warn');
-      showBanner('KEY 被拒绝，先到「设置」核对。右上角的「识别」「整理」标签可以点一下重测。');
+      showBanner('KEY 被拒绝，先到「设置」核对。右上角的「识别」「整理」标签可以点一下重测。',
+        { kind: 'error', sticky: true });
       return;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setEmotion('38');               // 拒绝/受限
       setModeText('无麦克风接口', 'warn');
-      showBanner('这个页面拿不到麦克风接口——请用 http://127.0.0.1:8787 打开（局域网 IP 或 https 才行）。');
+      showBanner('这个页面拿不到麦克风接口——请用 http://127.0.0.1:8787 打开（局域网 IP 或 https 才行）。',
+        { kind: 'error', sticky: true });
       return;
     }
     try {
@@ -2796,7 +3842,8 @@
       });
     } catch (err) {
       setModeText('麦克风被拒绝', 'warn');
-      showBanner(`拿不到麦克风（${err.name}：${err.message}）。点地址栏左边的锁/麦克风图标，把权限改成「允许」，再点开始。`);
+      showBanner(`拿不到麦克风（${err.name}：${err.message}）。点地址栏左边的锁/麦克风图标，把权限改成「允许」，再点开始。`,
+        { kind: 'error', sticky: true });
       return;
     }
 
@@ -2849,6 +3896,10 @@
         silenceMs = 0;
         speechSeen = false;
       }
+
+      // 实时字幕（本地·流式 / 有道）：同一路 PCM 再喂一份
+      // （16k/16bit/单声道，100ms 一帧）。只是旁路，不影响上面的 15 秒切片和 flushSegment。
+      if (ydLiveMode()) ydPush(data, audioCtx.sampleRate);
     };
 
     sourceNode.connect(procNode);
@@ -2864,9 +3915,18 @@
     sourceNode.connect(analyser);
     startSpectrum();
 
+    modeSwitchSeq += 1;                 // 新一轮录音，作废旧模式检查
+    activeMode = savedModeNow();        // 本次录音真正用的识别方式（设置里保存的值）
     runToken += 1;
     running = true;
     paused = false;
+    ydSyncVisibility();                 // 记录页 + 录音中：允许窄条出现（有文字时才显示）
+    renderLiveFixBadge();               // 实时纠错状态徽标：录音中且纠错开着才显示
+    renderLiveFixConfigRow();
+    // 实时字幕：麦克风已经通了再连，省得连上了却没有声音
+    if (ydLiveMode()) ydStart();
+    acquireWakeLock('start');
+    startRecordHeartbeat();
 
     startedAt = Date.now() - (resume ? recordedSec * 1000 : 0);
     silenceMs = 0;
@@ -2885,6 +3945,7 @@
     lastRecoverErr = '';
     btnBackfill.classList.add('hidden');
     if (!resume) {
+      resetAnnotations();
       recordedSec = 0;
       segments = [];
       seqNo = 0;
@@ -2893,6 +3954,7 @@
       pageTitle = sessionTitle;
       pageCurated = false;
       restoredSameSession = false;
+      sessionWasResumed = false;
       stored.length = 0;
       btnRecover.classList.add('hidden');
       elTranscript.innerHTML = '';
@@ -2905,7 +3967,12 @@
       if (!sessionBaseAt) sessionBaseAt = Date.now() - recordedSec * 1000;
       if (!sessionId) sessionId = 'S' + Date.now();
       pageTitle = pageTitle || sessionTitle;
+      sessionWasResumed = true;
       ensureTranscriptRows();
+      confirmedDeferred.forEach(attachConfirmedDeferred);
+      for (const {item} of deferredUploads.values()) {
+        if (item.session === sessionId) seqNo = Math.max(seqNo, item.seq);
+      }
     }
     const badge = $('txMode');
     if (badge) badge.classList.add('hidden');
@@ -2916,12 +3983,6 @@
     setMainState('recording');
     syncMainState();
     btnPause.classList.remove('is-collapsed');
-    const actions = document.querySelector('.actions');
-    if (actions) {
-      actions.classList.add('is-dividing');
-      spawnSplash(btnMain, 5);
-      setTimeout(() => actions.classList.remove('is-dividing'), 640);
-    }
     syncNotesButton();
     setPauseLabel('暂停');
     setFollow(true);
@@ -2957,7 +4018,7 @@
     setTimeout(() => { if (running && !paused) setEmotion('16'); }, 700);
     updateStats();
     if (resume) {
-      showBanner(opts.hint || `继续上次的录音（已 ${durationText()}），接着往后记。`);
+      showBanner(opts.hint || `继续上次的录音（已 ${durationText()}），接着往后记。`, { kind: 'info' });
       persistSession();
     }
   }
@@ -2969,25 +4030,45 @@
     setEmotion(paused ? '04' : '16');
     setStatus(paused ? 'paused' : 'live');
     elSegInfo.textContent = paused ? '已暂停' : '正在听……';
+    ydSyncVisibility();                 // 暂停即隐藏；继续后等下一句再出现
 
     if (paused) {
+      ydPanelReset();                   // 暂停即隐藏，恢复后从下一句开始
+      releaseWakeLock();
+      stopRecordHeartbeat(false);
       flushSegment(false);  // 把当前半段先送出去
-      }
+      ydStop('已暂停');      // 暂停就没有音频帧了，别让有道那头干等
+    } else {
+      acquireWakeLock('resume');
+      startRecordHeartbeat();
+      if (ydLiveMode()) ydStart();
+    }
   }
 
   async function stop() {
-    if (!running && !segments.length && !stored.length) {
+    if (!running && !segments.length && !annotations.length && !stored.length && !deferredUploadCount()) {
       flashEmotion('12', '02', 2600);   // 失落
-      showBanner('现在既没在录音，也没有可保存的内容。先点「开始听课」；如果刚录完，稿子已经存好了。');
+      showBanner('现在既没在录音，也没有可保存的内容。先点「开始听课」；如果刚录完，稿子已经存好了。',
+        { kind: 'info' });
       return;
     }
     const wasRunning = running;
+    closeAnnotationEditor();
+    annotationSessionClosed = true;
+    $('btnAnnotation').disabled = true;
+    modeSwitchSeq += 1;                // 解除了录音状态：之后保存只改配置，下次录音才切链路
     running = false;
+    renderLiveFixBadge();              // 收尾时收起纠错徽标
+    renderLiveFixConfigRow();
+    ydPanelReset();                    // 收尾中不再显示实时字幕
+    ydSyncVisibility();
+    releaseWakeLock();
+    stopRecordHeartbeat(false);
     setModeText('收尾中…', 'busy');
 
     setMainState('busy');
-    // 看门狗：万一收尾里某一步卡住，15 秒后把按钮放回来，不至于永远卡着
-    const watchdog = setTimeout(() => {
+    // 收尾保护：万一收尾里某一步卡住，15 秒后把按钮放回来，不至于永远卡着
+    const finishGuard = setTimeout(() => {
       if (mainState === 'busy') setMainState('recording');
     }, 15000);
     hideBanner();
@@ -3005,6 +4086,12 @@
       console.error('停止麦克风失败', err);
     }
     paused = true;
+    // 实时字幕先收尾（发结束帧让有道吐最后一句）；正式稿仍然由下面这行 flushSegment 生成
+    try {
+      ydStop('已停止');
+    } catch (err) {
+      console.error('停止实时字幕失败', err);
+    }
     try {
       flushSegment(true);
     } catch (err) {
@@ -3025,9 +4112,8 @@
 
     setStatus('idle');
     setStatsView('idle');
-    setMainState('idle');
     btnPause.classList.add('is-collapsed');
-    clearTimeout(watchdog);
+    clearTimeout(finishGuard);
     updateModeChip();
     elSegInfo.textContent = `共 ${segments.length} 段`;
     setEmotion('41');
@@ -3035,25 +4121,37 @@
 
     // 收尾期间先停掉自动补识别，并等它手上那一段处理完，避免同一段被两边重复识别
     autoRecoverNextAt = Date.now() + 120000;
+    const stopSession = sessionId;
+    const snapshotSource = segments;
+    const pending = [];
+    const deferred = [];
+    const meta = {
+      title: sessionTitle || pageTitle || defaultTitle(),
+      session: stopSession, sessionBaseAt, recordedSec, shots: shots.slice(),
+      annotations: copyAnnotations(annotations),
+      speakers: { ...spkLabels }, lang: currentLang, resume: sessionWasResumed, deferred,
+    };
+    for (const entry of deferredUploads.values()) {
+      if (entry.item.session !== stopSession || entry.item.finishQueue) continue;
+      entry.item.finishQueue = pending;
+      entry.item.finishing = true;
+      deferred.push(entry.confirmed);
+    }
     const waitRecoverAt = Date.now();
     while (recoverBusy && Date.now() - waitRecoverAt < 15000) {
       await sleep(200);
     }
     // 存稿之后自动整理：完整讲稿 + 结构化笔记
     // 交给后台：把这一节的数组引用和待补识别音频一起打包，后台自己等、自己存
-    const snapshotSource = segments;
-    const pending = stored.splice(0);
+    if (stopSession === sessionId) pending.push(...stored.splice(0));
+    pending.forEach((item) => { item.finishing = true; });
     updateStats();
     updateRecoverBtn();
     setView('jobs');
 
     persistSession();  // 保留恢复副本，直到服务端确认转写稿已经落盘
     flushDraftSync();  // 收尾这一刻就把草稿写实，后面异步整理失败也不会丢
-    finishSession(snapshotSource, pending, {
-      title: sessionTitle || pageTitle || defaultTitle(),
-      duration: elClock.textContent,
-      session: sessionId,
-    });
+    finishSession(snapshotSource, pending, meta);
 
     // 本节已交给后台；恢复副本由 finishSession 在保存成功后清除。
     elTranscript.innerHTML = '<p class="empty">本节已交给后台保存和整理，内容可在「历史」里查看。点「开始听课」录下一节。</p>';
@@ -3066,6 +4164,7 @@
     const titleEl = $('txTitle');
     if (titleEl) titleEl.textContent = '转写记录';
     syncNotesButton();   // 本节内容还在内存里，允许再整理一次
+    setMainState('idle');
   }
 
   async function waitForLivePending(timeoutMs, onTick) {
@@ -3091,35 +4190,55 @@
     meta.title = meta.title || pageTitle || sessionTitle || defaultTitle();
     meta.session = meta.session || sessionId;
     const job = existingJob || startJob(meta.title);
-    updateJob(job, { status: 'running', detail: '等待最后几段识别…', draftTitle: meta.title, kind: job.kind || 'finish' });
+    updateJob(job, { status: 'running', detail: '等待最后几段识别…', draftTitle: meta.title,
+      draftSessionId: meta.session, kind: job.kind || 'finish' });
     setView('jobs');
     setEmotion('37');                  // 复述回忆：开始保存并整理
     setTimeout(() => setEmotion('30'), 900);
+
+    if (meta.deferred?.length) {
+      updateJob(job, { detail: `正在等待 ${meta.deferred.length} 段音频存盘确认，失败会自动重传…` });
+      await Promise.all(meta.deferred);
+      meta.deferred = [];
+    }
 
     // 0) 还没传完的音频先等；服务挂着时最多等 45 秒，期间健康探测会把它拉回来
     if (livePendingCount() > 0) {
       const waited = await waitForLivePending(45000, (left) => {
         updateJob(job, { detail: `还有 ${left} 段在补传，等本地服务…` });
-        if (serverDown) showBanner(`还有 ${left} 段没传完，正在等本地服务回来；服务恢复后会自动补传。`);
+        if (serverDown) showBanner(`还有 ${left} 段没传完，正在等本地服务回来；服务恢复后会自动补传。`,
+          { kind: 'warning', sticky: true });
       });
       if (waited.remaining > 0) {
         pendingFinish = { source, pending, meta, job };
         updateJob(job, { detail: `还差 ${waited.remaining} 段没补传完，服务恢复后自动继续` });
-        showBanner(`还差 ${waited.remaining} 段没补传完，先不整理。服务恢复后会自动接着整理，别关这个页面。`);
+        showBanner(`还差 ${waited.remaining} 段没补传完，先不整理。服务恢复后会自动接着整理，别关这个页面。`,
+          { kind: 'warning', sticky: true });
         notice(`还差 ${waited.remaining} 段没补传完，先没整理；服务恢复后会自动继续。`, '', 20000);
         return;
       }
+    }
+
+    // 0b) 本地 15 秒的实时纠错是异步的：快照前等它收敛一小会儿，让存稿尽量拿到纠错后的文字；
+    //     纠错失败/超时本来就保留原文，等到上限就先存当前文字，不卡住收尾。
+    if (liveFixPendingCount('local') > 0) {
+      updateJob(job, { detail: '等待实时纠错…' });
+      const fixIdle = await waitForLiveFixIdle(9000, (left) => updateJob(job, {
+        detail: `等待实时纠错（还有 ${left} 段）…`,
+      }));
+      if (!fixIdle) updateJob(job, { detail: '实时纠错还没回来，先存当前文字…' });
     }
 
     const snapshot = (source || [])
       .filter((x) => (x.text || '').trim())
       .map((x) => ({
         seq: x.seq, at: x.at, time: x.time, text: x.text, tr: x.tr || '',
-        spk: spkLabels[String(x.seq)] || x.spk || 0,
+        spk: (meta.session === sessionId ? spkLabels : meta.speakers)[String(x.seq)] || x.spk || 0,
       }));
 
     // 1) 后台补识别：把存盘的音频转成文字，结果写进快照，不碰界面
     let pendingFailed = 0;
+    const recognizedDeferred = [];
     if (pending.length) {
       updateJob(job, { detail: `补识别 ${pending.length} 段…` });
       for (const item of pending) {
@@ -3132,59 +4251,71 @@
           const data = await localJson('/api/transcribe-file', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ session: meta.session, seq: item.seq, lang: currentLang }),
+            body: JSON.stringify({ session: meta.session, seq: item.seq, lang: meta.lang }),
           }, 65000);
           const text = (data.text || '').trim();
+          if (item.deferredKey) recognizedDeferred.push(item);
           if (text) {
             snapshot.push({
               seq: item.seq, at: item.at, time: item.timeLabel, text, tr: '',
-              spk: spkLabels[String(item.seq)] || 0,
+              spk: (meta.session === sessionId ? spkLabels : meta.speakers)[String(item.seq)] || 0,
             });
           }
         } catch (_) { pendingFailed += 1; /* 单段失败不影响整体，最后明确提示 */ }
       }
     }
 
-    if (!snapshot.length) {
+    // 2) 当前页 + 未整理草稿合并，时间轴从最早一段重排
+    const mergedInfo = mergeForNotes(snapshot, meta.title, null, meta);
+    const finalSegments = mergedInfo.segments;
+    if (!finalSegments.length && !mergedInfo.annotations.length) {
       updateJob(job, { status: 'error', detail: '这一节没有识别到内容' });
       notice('这节没听到内容，白录了。', '', 15000);
       return;
     }
-
-    // 2) 当前页 + 未整理草稿合并，时间轴从最早一段重排
-    const mergedInfo = mergeForNotes(snapshot, meta.title);
-    const finalSegments = mergedInfo.segments;
     const added = mergedInfo.added;
     const duration = fmtClock((mergedInfo.durationSec || 0) * 1000);
     if (added > 0) updateJob(job, { detail: `合并上次未整理的 ${added} 段…` });
 
     // 3) 存转写稿（合并后的版本，连同截图清单一起存）
     updateJob(job, { detail: '保存转写稿…' });
-    for (let guard = 0; guard < 40 && pendingShot; guard += 1) {
+    for (let guard = 0; guard < 40 && (pendingShot || pastePending > 0); guard += 1) {
       await new Promise((r) => setTimeout(r, 150));
     }
-    const shotList = mergedInfo.shots || shots.map((x) => ({ sec: x.sec, name: x.name }));
+    const shotList = mergedInfo.shots;
     let saved = false;
-    let saveRes = await postJsonRetry('/api/save',
-      { title: meta.title, duration, segments: finalSegments, shots: shotList }, 4, 1500);
+    const saveBody = {
+      title: meta.title, duration, session: meta.session, segments: finalSegments, shots: shotList,
+      annotations: mergedInfo.annotations,
+      resume: meta.resume, basePath: knownTranscriptPath(meta.session),
+    };
+    let saveRes = await postJsonRetry('/api/save', saveBody, 4, 1500);
     if (!saveRes.ok && await waitForServer(45000)) {
       // 服务刚重启回来，再给一次机会
-      saveRes = await postJsonRetry('/api/save',
-        { title: meta.title, duration, segments: finalSegments, shots: shotList }, 2, 1500);
+      saveRes = await postJsonRetry('/api/save', saveBody, 2, 1500);
     }
     if (saveRes.ok) saved = !!saveRes.data.path;
-    if (saved) dirty = false;
+    if (saved && meta.session === sessionId) dirty = false;
 
     if (!saved) {
       updateJob(job, { status: 'error', detail: '转写稿没存成（服务未响应）', retryable: false });
       notice('稿子没存上，本地服务好像断了。刷新页面后这一节还在，重新点「结束并保存」即可。', '', 20000);
       return;
     }
+    await Promise.all(recognizedDeferred.map(removeDeferredReceipt));
     const transcriptPath = saveRes.data.path;
+    rememberDocPath('t:' + meta.title, 'transcript', transcriptPath);
+    rememberDocPath('s:' + meta.session, 'transcript', transcriptPath);
 
     if (segments === source && !running) clearStored();
-    flushDraftSync();
+    if (meta.session === sessionId) flushDraftSync();
 
+    if (!finalSegments.length) {
+      markSessionDone(meta.session, meta.title);
+      updateJob(job, { status: 'done', pct: 100, detail: '批注已存入转写稿', transcript: transcriptPath });
+      notice('批注已保存。', transcriptPath, 18000);
+      return;
+    }
     if (!notesReady) {
       updateJob(job, {
         status: 'done', detail: '只存了转写稿（未配置 DeepSeek KEY）',
@@ -3212,6 +4343,7 @@
     try {
       out = await requestNotes({
         title: meta.title, duration, segments: finalSegments, shots: shotList,
+        annotations: mergedInfo.annotations, transcriptSource: transcriptPath,
       }, (d) => {
         const text = progressText(d);
         const pct = progressPct(d);
@@ -3224,11 +4356,12 @@
 
     if (out && out.notes_path) {
       finishProgress('整理完成');
-      // 这节已经整理完：同 session 的草稿清掉；没有别的后台任务占着同名草稿时，按标题兜底全清
-      removeDraft(meta.title, meta.session || sessionId);
-      if (!backgroundJobFor(meta.title)) removeDraft(meta.title);
-      pageCurated = true;
-      restoredSameSession = false;
+      // 这节已经整理完：落盘「完成」标记，并清掉同 session / 同标题的残留草稿
+      markSessionDone(meta.session, meta.title);
+      rememberDocPath('t:' + meta.title, 'article', out.article_path);
+      rememberDocPath('t:' + meta.title, 'notes', out.notes_path);
+      rememberDocPath('s:' + meta.session, 'article', out.article_path);
+      rememberDocPath('s:' + meta.session, 'notes', out.notes_path);
       updateJob(job, {
         status: 'done', pct: 100,
         detail: added > 0 ? `讲稿和笔记都已生成（含上次未整理 ${added} 段）` : '讲稿和笔记都已生成',
@@ -3243,12 +4376,13 @@
         : '上一节处理完了：点气泡，或到「处理」里看。';
       const others = otherDraftTitles(meta.title);
       if (others.length) {
-        setTimeout(() => showBanner(`另有《${others[0].title}》的 ${draftCount(others[0])} 段不是这门课，先留着没合并。`), 1200);
+        setTimeout(() => showBanner(`另有《${others[0].title}》的 ${draftCount(others[0])} 段不是这门课，先留着没合并。`,
+          { kind: 'warning', sticky: true }), 1200);
       }
       renderDraftBar();
     } else {
       clearGlobalProgress();
-      restoredSameSession = false;    // 没整理成，这节的草稿要让人看见并能重试
+      if (meta.session === sessionId) restoredSameSession = false;
       updateJob(job, {
         status: 'error', pct: 100,
         detail: '整理没成，转写稿已保存，未整理草稿还在',
@@ -3263,16 +4397,21 @@
       renderDraftBar();
     }
     if (pendingFailed) {
-      setTimeout(() => showBanner(`另外有 ${pendingFailed} 段补识别没成功，没进这份稿子。`), 800);
+      setTimeout(() => showBanner(`另外有 ${pendingFailed} 段补识别没成功，没进这份稿子。`,
+        { kind: 'warning', sticky: true }), 800);
     }
     setTimeout(() => setEmotion('15'), 2400);
   }
 
-  async function saveSession() {
+  async function saveSession(snapshot) {
+    const savingSession = sessionId;
     try { await refreshSpeakers(); } catch (_) {}
-    const usable = segments.filter((s) => (s.text || '').trim())
+    if (savingSession !== sessionId) return false;
+    const savingAnnotations = annotations;
+    const keepTitle = pageTitle || sessionTitle || defaultTitle();
+    const usable = snapshot ? snapshot.segments : segments.filter((s) => (s.text || '').trim())
       .slice().sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
-    if (!usable.length) {
+    if (!usable.length && !annotations.length) {
       elFoot.textContent = '没有识别到内容，未保存。';
       return false;
     }
@@ -3281,30 +4420,40 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          title: `课堂记录 ${new Date().toLocaleDateString('zh-CN')}`,
-          duration: durationText(),
+          title: keepTitle,
+          duration: snapshot ? fmtClock((snapshot.durationSec || 0) * 1000) : durationText(),
+          session: savingSession,
+          resume: sessionWasResumed,
+          basePath: knownTranscriptPath(savingSession),
+          annotations: snapshot ? snapshot.annotations : savingAnnotations,
           segments: usable.map((s) => ({
             time: s.time, text: s.text, tr: s.tr || '',
-            spk: spkLabels[String(s.seq)] || 0,
+            spk: (snapshot && Number(s.spk)) || spkLabels[String(s.seq)] || 0,
           })),
+          shots: snapshot ? snapshot.shots : shots.map((x) => ({ sec: x.sec, name: x.name })),
         }),
       });
       const data = await res.json();
       if (data.path) {
-        dirty = false;
+        rememberDocPath('t:' + keepTitle, 'transcript', data.path);
+        rememberDocPath('s:' + savingSession, 'transcript', data.path);
+        if (savingSession !== sessionId) return data.path;
+        if (savingAnnotations === annotations) dirty = false;
         elSaved.textContent = `已保存：${data.path}`;
         elSaved.classList.remove('hidden');
-        elFoot.textContent = notesReady ? '转写稿已存好，接着整理讲稿和笔记…' : '转写稿已存到工作区。';
+        elFoot.textContent = usable.length && notesReady ? '转写稿已存好，接着整理讲稿和笔记…' : '转写稿已存到工作区。';
         syncNotesButton();
-        return true;
+        return data.path;
       }
       syncNotesButton();
-      showBanner(`保存失败：${data.error || '未知原因'}。稿子还在页面里，可以先点「生成笔记」重试。`);
+      showBanner(`保存失败：${data.error || '未知原因'}。稿子还在页面里，可以先点「生成笔记」重试。`,
+        { kind: 'error', sticky: true });
       return false;
     } catch (err) {
       reportClientError('save', err, `segments=${usable.length}`);
       syncNotesButton();
-      showBanner(`保存失败：连不上本地服务（${err.message}）。桌面黑窗口可能被关了，重新启动后点「生成笔记」还能救回来。`);
+      showBanner(`保存失败：连不上本地服务（${err.message}）。桌面黑窗口可能被关了，重新启动后点「生成笔记」还能救回来。`,
+        { kind: 'error', sticky: true });
       return false;
     }
   }
@@ -3315,12 +4464,12 @@
     const text = segments.filter((s) => (s.text || '').trim())
       .map((s) => (s.tr ? `[${s.time}] ${s.text}\n    ↳ ${s.tr}` : `[${s.time}] ${s.text}`))
       .join('\n');
-    if (!text) { showBanner('还没有内容可复制。'); return; }
+    if (!text) { showBanner('还没有内容可复制。', { kind: 'info' }); return; }
     try {
       await navigator.clipboard.writeText(text);
       elFoot.textContent = '已复制到剪贴板。';
     } catch (err) {
-      showBanner(`复制失败：${err.message}`);
+      showBanner(`复制失败：${err.message}`, { kind: 'error', sticky: true });
     }
   }
 
@@ -3368,7 +4517,7 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
-  function mdToHtml(md) {
+  function mdToHtml(md, legacyTimeLinks = true) {
     const esc = (s) => String(s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
@@ -3388,16 +4537,30 @@
           const safeSrc = String(src).replace(/"/g, '%22').replace(/</g, '%3C');
           return `<img class="note-img" loading="lazy" alt="${safeAlt}" src="${safeSrc}">`;
         })
-      .replace(/\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g, '<a class="ts-jump" data-t="$1">$1</a>')
+      .replace(/\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g, (match, time) => legacyTimeLinks ? `<a class="ts-jump" data-t="${time}">${time}</a>` : match)
       // （理论）（现状）（方法）（案例）（对比） -> 彩色胶囊
       .replace(/（(理论|现状|方法|案例|对比|原则|风险)）/g, (m, k) =>
         `<span class="note-tag t-${TAG_CLASS[k] || 'other'}">${k}</span>`);
-    const lines = esc(md).split(/\r?\n/);
+    const lines = String(md).split(/\r\n|\r|\n/);
     const out = [];
     let list = null;
     const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
-    for (const raw of lines) {
-      const line = raw.trim();
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      const annotation = /^> (~{3,})text lecture-annotation [0-9]+ [A-Za-z0-9_-]+$/.exec(raw);
+      if (annotation) {
+        closeList();
+        const literal = [];
+        const fence = '> ' + annotation[1];
+        while (i + 1 < lines.length && lines[i + 1].startsWith('> ')) {
+          const quoted = lines[++i];
+          if (quoted === fence) break;
+          literal.push(quoted.slice(2));
+        }
+        out.push(`<pre style="white-space: pre-wrap"><span>${esc(literal.join('\n'))}</span></pre>`);
+        continue;
+      }
+      const line = esc(raw).trim();
       if (!line) { closeList(); continue; }
       let m;
       if ((m = line.match(/^(#{1,5})\s+(.*)$/))) {
@@ -3453,7 +4616,7 @@
   }
 
 
-  // 导出：html / pdf / docx
+  // 导出：html / docx
   async function exportDoc(fmt, explicit) {
     const src = explicit || (currentTab === 'article' ? lastArticlePath : lastNotesPath)
       || lastNotesPath || lastArticlePath || historyDocPath;
@@ -3496,14 +4659,27 @@
 
   async function generateNotes(opts = {}) {
     const notesTitle = pageTitle || sessionTitle || (latestDraft() && latestDraft().title) || defaultTitle();
+    const notesSession = sessionId;
+    const annotationSnapshot = annotations;
     const mergedInfo = mergeForNotes(segments, notesTitle);
     const usable = mergedInfo.segments;
-    if (!usable.length) { showBanner('还没有转写内容。'); return; }
+    if (!usable.length && !mergedInfo.annotations.length) {
+      showBanner('还没有转写内容。', { kind: 'info' });
+      return;
+    }
+    if (!usable.length) {
+      if (await saveSession() && notesSession === sessionId && annotationSnapshot === annotations) {
+        markSessionDone(notesSession, notesTitle);
+        showBanner('批注已存入转写稿。', { kind: 'success' });
+      }
+      return;
+    }
 
-    // 手动点「生成」时页面上的稿子可能还没落盘，先存一份，避免之后点开始就丢
-    if (dirty) {
-      try { await refreshSpeakers(); } catch (_) {}
-      await saveSession();
+    // 手动生成使用同一份时间轴保存与整理，避免稿件上的时间码落到别处。
+    let transcriptPath = knownTranscriptPath(notesSession);
+    if (dirty || !transcriptPath || mergedInfo.added || usable.some((seg, i) => seg.time !== segments[i]?.time)) {
+      transcriptPath = await saveSession(mergedInfo);
+      if (!transcriptPath && mergedInfo.annotations.length) return;
     }
 
     hideBanner();
@@ -3528,7 +4704,9 @@
     try {
       const data = await requestNotes({
         title: notesTitle,
+        transcriptSource: transcriptPath || undefined,
         duration: fmtClock((mergedInfo.durationSec || 0) * 1000),
+        annotations: mergedInfo.annotations,
         segments: usable.map((seg) => ({
           time: seg.time, text: seg.text, tr: seg.tr || '',
           spk: Number(seg.spk) || spkLabels[String(seg.seq)] || 0,
@@ -3542,7 +4720,7 @@
         setEmotion('34');
         updateJob(job, { status: 'error', detail: String(data.error || res.status).slice(0, 60) });
         setTimeout(() => setEmotion('15'), 2400);
-        showBanner(`生成失败：${data.error || res.status}`);
+        showBanner(`生成失败：${data.error || res.status}`, { kind: 'error', sticky: true });
         return;
       }
       lastNotes = data.notes || '';
@@ -3551,16 +4729,21 @@
       lastArticle = data.article || '';
       lastNotesPath = data.notes_path || '';
       lastArticlePath = data.article_path || '';
-      removeDraft(notesTitle);
-      pageCurated = true;
-      dirty = false;
+      rememberDocPath('t:' + notesTitle, 'article', lastArticlePath);
+      rememberDocPath('t:' + notesTitle, 'notes', lastNotesPath);
+      rememberDocPath('s:' + notesSession, 'article', lastArticlePath);
+      rememberDocPath('s:' + notesSession, 'notes', lastNotesPath);
+      if (notesSession !== sessionId || annotationSnapshot === annotations) {
+        markSessionDone(notesSession, notesTitle);
+        if (notesSession === sessionId) dirty = false;
+      }
       renderDraftBar();
       updateJob(job, {
         status: 'done',
         detail: mergedInfo.added > 0
           ? `讲稿和笔记已生成（含上次未整理 ${mergedInfo.added} 段）`
           : '讲稿和笔记已生成',
-        article: data.article_path, notes: data.notes_path,
+        article: data.article_path, notes: data.notes_path, transcript: transcriptPath,
       });
       const artTab = tabs.find((t) => t.dataset.tab === 'article');
       if (artTab) artTab.disabled = !lastArticle;
@@ -3584,7 +4767,7 @@
     } catch (err) {
       updateJob(job, { status: 'error', detail: err.message.slice(0, 60) });
       notesModal.classList.add('hidden');
-      showBanner(`生成失败：${err.message}`);
+      showBanner(`生成失败：${err.message}`, { kind: 'error', sticky: true });
       return null;
     } finally {
       btnNotes.textContent = label;
@@ -3599,7 +4782,7 @@
       await navigator.clipboard.writeText(md);
       elFoot.textContent = currentTab === 'article' ? '原文已复制。' : '笔记已复制。';
     } catch (err) {
-      showBanner(`复制失败：${err.message}`);
+      showBanner(`复制失败：${err.message}`, { kind: 'error', sticky: true });
     }
   }
 
@@ -3616,7 +4799,8 @@
 
   function missingKeys(cfg) {
     const out = [];
-    if (!cfg.has_key) out.push('语音识别');
+    // 本地 / 有道实时同传都不需要云端 KEY：只有走云端接口时才提示「还差语音识别的 KEY」
+    if (!cfg.has_key && cfg.asr_mode === 'cloud') out.push('语音识别');
     if (!cfg.has_notes_key) out.push('笔记整理');
     return out;
   }
@@ -3639,7 +4823,9 @@
     tip.classList.remove('hidden');
     tip.onclick = () => {
       hideBanner();
-      const target = !cfg.has_key ? 'cfgKey' : 'cfgNotesKey';
+      // 本地模式下识别那格是收起来的：焦点永远落在「真的缺 KEY」的那个输入框
+      const needAsrKey = !cfg.has_key && cfg.asr_mode === 'cloud';
+      const target = needAsrKey ? 'cfgKey' : 'cfgNotesKey';
       $('modal').classList.remove('hidden');
       setTimeout(() => {
         const el = $(target);
@@ -3689,11 +4875,920 @@
     el.textContent = lines.join('\n');
   }
 
+  // ------------------------------------------------------------ 识别方式
+  // local  = 进程内本地模型 + 15 秒切片（正式稿，默认）
+  // stream = 本地流式（选项②）：录音时实时字幕走 /api/asr-stream?mode=local，
+  //          只出原文；正式稿仍由本地 15 秒切片生成
+  // youdao = 有道云实时同传：只出录音时的实时字幕草稿，正式稿仍然走本地 15 秒管线
+  // 保存后服务端每次请求现读配置，立即生效，不用重启。
+  let asrMode = 'local';          // 设置里选中/保存的识别方式
+  let activeMode = 'local';       // 当前录音实际使用的识别方式（录音中可即时切）
+  let modeSwitchSeq = 0;          // 异步模型检查的代次：旧检查不许覆盖新保存
+  let liveFixOn = false;         // 实时纠错：本地 15 秒正式段 + 本地流式实时字幕
+  let streamModel = null;        // /api/asr-model/status 的最近一次结果
+  let streamPollTimer = 0;
+
+  function setAsrMode(mode, localState) {
+    asrMode = (mode === 'cloud' || mode === 'youdao' || mode === 'stream') ? mode : 'local';
+    const box = $('cfgAsrMode');
+    if (box) {
+      box.querySelectorAll('button[data-mode]').forEach((b) => {
+        const on = b.dataset.mode === asrMode;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    }
+    // 云端要接口地址 / KEY，有道要 appKey / appSecret，本地流式要模型：各占一块
+    const cloud = asrMode === 'cloud';
+    const yd = asrMode === 'youdao';
+    const stream = asrMode === 'stream';
+    ['cfgCloudFields', 'cfgCloudPrompt'].forEach((id) => {
+      const el = $(id);
+      if (el) el.classList.toggle('hidden', !cloud);
+    });
+    const ydBox = $('cfgYdFields');
+    if (ydBox) ydBox.classList.toggle('hidden', !yd);
+    const streamBox = $('cfgStreamFields');
+    if (streamBox) streamBox.classList.toggle('hidden', !stream);
+    // 实时纠错常驻在识别方式下：可用性跟当前真正跑的链路走（录音中 activeMode，空闲时当前选择）
+    renderLiveFixConfigRow();
+    // 实时字幕显示只看正在跑的链路；这里不能按设置里尚未保存的选择来显隐
+    ydPanelMode(ydLiveMode());
+    // 本地流式不翻译：「原文+译文」开关藏起来，字幕只留原文
+    ydBiApply(ydBiMode);
+    const note = $('cfgAsrNote');
+    if (note) note.textContent = cloud ? '需要接口地址和 KEY'
+      : (yd ? '实时字幕 · 正式稿仍在本机'
+        : (stream ? '实时字幕 · 离线 · 正式稿仍在本机' : '本机离线 · 不上传'));
+    renderAsrState(localState);
+    renderLiveFixBadge();
+  }
+
+  // 设置里的实时纠错开关可用性：录音中跟 activeMode，空闲时跟当前选择
+  function liveFixUiMode() {
+    return running ? activeMode : asrMode;
+  }
+
+  function renderLiveFixConfigRow() {
+    const mode = liveFixUiMode();
+    const fixOk = mode === 'local' || mode === 'stream';
+    const fixBox = $('optLiveFix');
+    if (fixBox) fixBox.disabled = !fixOk;
+    const fixLabel = $('cfgLiveFixLabel');
+    if (fixLabel) fixLabel.classList.toggle('is-disabled', !fixOk);
+    const fixTip = $('cfgLiveFixTip');
+    if (fixTip) {
+      fixTip.textContent = mode === 'youdao' ? '有道云模式不适用' : '当前识别方式不适用';
+      fixTip.classList.toggle('hidden', fixOk);
+    }
+  }
+
+  // 最近一次保存到服务端的识别方式：设置里未保存的点击预览不算
+  function savedModeNow() {
+    const raw = lastCfg && typeof lastCfg.asr_mode === 'string' ? lastCfg.asr_mode : '';
+    if (raw === 'local' || raw === 'stream' || raw === 'youdao' || raw === 'cloud') return raw;
+    return asrMode;
+  }
+
+  // 录音中保存识别方式：立即切当前链路（只动 WS/字幕，15 秒上传和录音不动）。
+  // 返回需要给用户的提示 { text, kind, autoHide }；null 表示无需提示。
+  async function applyRecordingModeChange() {
+    const token = ++modeSwitchSeq;        // 任何一次保存都作废更早的异步检查
+    if (!running) return null;            // 不在录音：只是保存设置，下次录音生效
+    const target = asrMode;
+    if (!target || target === activeMode) return null;
+    const current = activeMode;
+    if (target === 'youdao') {
+      return { text: '录音中不支持切到有道云，请先结束录音', kind: 'warning', autoHide: 6000 };
+    }
+    if (current === 'youdao') {
+      return { text: '录音中不支持切出有道云，请先结束录音', kind: 'warning', autoHide: 6000 };
+    }
+    if (current === 'local' && target === 'stream') {
+      const st = await refreshStreamModel();      // 立即检查 /api/asr-model/status
+      if (token !== modeSwitchSeq || !running || activeMode !== 'local' || asrMode !== 'stream') return null;
+      if (!st || !st.installed) {
+        return {
+          text: '流式模型还没下载（约 340MB）：先在设置里下载；这次继续用本地 15 秒',
+          kind: 'warning', autoHide: 7000,
+        };
+      }
+      activeMode = 'stream';
+      ydBiApply(ydBiMode);
+      if (!paused) ydStart();
+      else ydSyncVisibility();
+      renderLiveFixBadge();
+      renderLiveFixConfigRow();
+      return null;
+    }
+    if (current === 'stream' && target === 'local') {
+      activeMode = 'local';
+      ydCloseForModeSwitch();
+      ydBiApply(ydBiMode);
+      renderLiveFixBadge();
+      renderLiveFixConfigRow();
+      return null;
+    }
+    // 老云端配置等未列出的组合：录音中不切
+    return { text: '录音中不支持切换识别方式，请先结束录音', kind: 'warning', autoHide: 6000 };
+  }
+
+  // 状态一行：本地看模型，云端说有网就行，有道看 key 填没填
+  function renderAsrState(st) {
+    const el = $('cfgAsrState');
+    if (!el) return;
+    st = st || {};
+    el.className = 'cfg-asrstate';
+    if (asrMode === 'cloud') {
+      el.textContent = '云端识别：每段音频会发到上面的接口地址，需要能上网。';
+      return;
+    }
+    if (asrMode === 'youdao') {
+      const keyIn = $('cfgYdKey') ? $('cfgYdKey').value.trim() : '';
+      const secIn = $('cfgYdSecret') ? $('cfgYdSecret').value.trim() : '';
+      const has = !!(lastCfg && lastCfg.has_yd) || !!(keyIn && secIn);
+      // idle 只是「还没加载」，真正坏了才是 missing / error
+      const localOk = st.state !== 'missing' && st.state !== 'error';
+      const parts = [has ? '有道已配置' : '还没填 appKey / appSecret'];
+      parts.push(localOk ? '正式稿在本机识别' : '正式稿要本地模型（当前不可用）');
+      el.className = 'cfg-asrstate' + (has && localOk ? ' ok' : (has ? '' : ' err'));
+      el.textContent = parts.join(' · ');
+      return;
+    }
+    if (asrMode === 'stream') {
+      // 流式模型只影响实时字幕；正式稿看 SenseVoice，两者分开说清楚
+      const localOk = st.state !== 'missing' && st.state !== 'error';
+      el.className = 'cfg-asrstate' + (localOk ? ' ok' : ' err');
+      el.textContent = localOk
+        ? '实时字幕用本地流式模型（离线）· 正式稿仍走本机 15 秒切片'
+        : '正式稿要本地 SenseVoice 模型，当前不可用；实时字幕另需流式模型';
+      return;
+    }
+    const state = st.state || '';
+    let cls = '';
+    let text = '';
+    if (state === 'ready') {
+      cls = 'ok';
+      text = (st.msg || '本地模型就绪') + ' · 识别全程不出这台电脑';
+    } else if (state === 'loading') {
+      cls = 'busy';
+      text = '本地模型加载中…（首次识别约 1~4 秒）';
+    } else if (state === 'missing') {
+      cls = 'err';
+      text = (st.msg || '本地模型缺失') + '。可以切到上面的云端接口先用。';
+    } else if (state === 'error') {
+      cls = 'err';
+      text = st.msg || '本地模型加载失败';
+    } else {
+      text = '本地模型未加载 · 首次识别时自动加载（约 1~4 秒），之后常驻';
+    }
+    el.className = 'cfg-asrstate' + (cls ? ' ' + cls : '');
+    el.textContent = text;
+  }
+
+  // ------------------------------------------------ 本地·流式模型（下载/进度）
+  // 模型不进安装包（约 340MB）：未安装时给「下载模型」按钮，下载中轮询 status
+  // 显示进度条 + 百分比，失败可重试（服务端支持断点续传）。
+  function fmtMb(n) { return (Number(n || 0) / 1048576).toFixed(1); }
+
+  function renderStreamModel(st) {
+    if (st) streamModel = st;
+    const state = $('cfgStreamState');
+    const btn = $('btnModelDownload');
+    const prog = $('cfgModelProg');
+    const fill = $('cfgModelProgFill');
+    const pct = $('cfgModelProgText');
+    if (!state) return;
+    const cur = streamModel || {};
+    const installed = !!cur.installed;
+    const downloading = !!cur.downloading;
+    const err = String(cur.error || '');
+    const total = Number(cur.total) || 0;
+    const done = Number(cur.downloaded) || 0;
+    const percent = total > 0 ? Math.min(100, Math.round((done / total) * 1000) / 10) : 0;
+
+    state.className = 'cfg-ydnote' + (installed ? ' ok' : (err ? ' err' : (downloading ? ' busy' : '')));
+    if (installed) {
+      state.textContent = '模型就绪 · 实时字幕全程不出这台电脑';
+    } else if (downloading) {
+      state.textContent = `正在下载模型：${fmtMb(done)} / ${fmtMb(total)} MB（${percent.toFixed(1)}%）`;
+    } else if (err) {
+      state.textContent = '下载失败：' + err;
+    } else {
+      state.textContent = '还没有流式模型（约 340MB）：下载后才能用「本地·流式」的实时字幕。';
+    }
+
+    if (btn) {
+      btn.classList.toggle('hidden', installed);
+      btn.disabled = downloading;
+      btn.textContent = downloading ? '下载中…'
+        : (err ? '重试下载（约 340MB）' : '下载模型（约 340MB）');
+    }
+    if (prog) {
+      const show = downloading || (!!err && done > 0);
+      prog.classList.toggle('hidden', !show);
+      prog.setAttribute('aria-valuenow', String(percent));
+      if (fill) fill.style.width = percent + '%';
+      if (pct) pct.textContent = percent.toFixed(1) + '%';
+    }
+    // 刷新页面时下载可能还在后台跑：看到 downloading 就继续轮询，进度不会停住
+    if (downloading) startStreamPoll();
+  }
+
+  function stopStreamPoll() {
+    clearInterval(streamPollTimer);
+    streamPollTimer = 0;
+  }
+
+  function startStreamPoll() {
+    if (streamPollTimer) return;
+    streamPollTimer = setInterval(refreshStreamModel, 800);
+  }
+
+  async function refreshStreamModel() {
+    try {
+      const res = await fetch('/api/asr-model/status');
+      const st = await res.json();
+      renderStreamModel(st);
+      if (!st.downloading) stopStreamPoll();
+      return st;
+    } catch (_) {
+      stopStreamPoll();
+      return null;
+    }
+  }
+
+  async function downloadStreamModel() {
+    const btn = $('btnModelDownload');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch('/api/asr-model/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const st = await res.json().catch(() => ({}));
+      if (!res.ok || st.error) throw new Error(st.error || ('HTTP ' + res.status));
+      renderStreamModel(st);
+      if (st.downloading) startStreamPoll();
+      if (st.installed) showBanner('本地流式模型已就绪。', { kind: 'success', autoHide: 4200 });
+    } catch (err) {
+      renderStreamModel(Object.assign({}, streamModel || {}, {
+        downloading: false,
+        error: String((err && err.message) || err),
+      }));
+      showBanner('模型下载失败：' + String((err && err.message) || err),
+        { kind: 'error', sticky: true });
+    }
+  }
+
+  (function initStreamModel() {
+    const btn = $('btnModelDownload');
+    if (btn) btn.addEventListener('click', downloadStreamModel);
+  })();
+
+  (function initAsrMode() {
+    const box = $('cfgAsrMode');
+    if (!box) return;
+    box.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-mode]') : null;
+      if (!btn || btn.disabled) return;
+      setAsrMode(btn.dataset.mode, (lastCfg && lastCfg.asr_local) || {});
+      if (btn.dataset.mode === 'stream') {
+        // 首次选②：模型没装就明确提示去哪下载（设置里那块也会亮出按钮）
+        refreshStreamModel().then((st) => {
+          if (st && !st.installed && !st.downloading) {
+            showBanner('「本地·流式」需要先下载模型（约 340MB）：点上面的「下载模型」开始，支持断点续传。',
+              { kind: 'info', autoHide: 6000 });
+          }
+        });
+      }
+    });
+  })();
+
+  // ------------------------------------------------------------ 有道云实时同传
+  // 录音时把 16k/16bit/单声道 PCM 按 100ms（3200 字节）一帧推到 /api/asr-stream，
+  // 服务端转发给有道、解析成 {type,text,translation,segId} 回推。这条链路只出草稿；
+  // 15 秒切片 → 本地识别的正式稿逻辑完全不受影响（断了也照样能存稿）。
+  const YD_FRAME_SAMPLES = 1600;      // 100ms @ 16kHz
+  let ydWs = null;
+  let ydOpen = false;
+  let ydPhase = 0;                    // 重采样跨块的相位，别每块都从 0 重新取
+  let ydPcm = null;
+  let ydFill = 0;
+  let ydCurSeg = null;                // 当前字幕对应的 segId（新句直接替换，不累积历史）
+  let ydSubTimer = 0;
+  let ydSuppressed = false;           // 被设置/面板/处理页临时压住，关闭后恢复当前句
+  let ydSilentClose = false;          // 静音超时关连接：别再补一条红色「已断开」
+  const YD_HOLD_MS = 1800;            // final 后停留 1.8 秒再淡出
+  let ydClosedByStop = false;
+  let ydBiMode = true;                // true = 原文+译文；false = 仅原文（只切显示，不重连）
+
+  function ydLiveMode() { return activeMode === 'youdao' || activeMode === 'stream'; }
+  function ydLocalStream() { return activeMode === 'stream'; }
+
+  // 实时字幕的显示方式：只切 DOM class，不重连、不清字幕。
+  // 选择持久化到 config.yd_translate（仅原文=false / 原文+译文=true），刷新后由 applyConfig 恢复。
+  // 本地·流式没有翻译：强制仅原文，并把「原文+译文」开关藏起来。
+  function ydBiApply(on) {
+    ydBiMode = on !== false;
+    const localOnly = ydLocalStream();
+    const box = $('ydLive');
+    if (box) box.classList.toggle('is-src-only', localOnly || !ydBiMode);
+    const seg = $('ydBiSeg');
+    if (seg) seg.classList.toggle('hidden', localOnly);
+    if (seg) {
+      seg.querySelectorAll('button[data-bi]').forEach((b) => {
+        const active = (b.dataset.bi === 'on') === ydBiMode;
+        b.classList.toggle('on', active);
+        b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    }
+    // 设置里那个老的「显示译文」开关跟着走，免得之后保存设置时被旧值拨回去
+    const chk = $('optYdTranslate');
+    if (chk) chk.checked = ydBiMode;
+  }
+
+  function ydBiPersist(on) {
+    if (lastCfg) lastCfg.yd_translate = on;
+    fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ yd_translate: on }),
+    }).then(async (res) => {
+      const cfg = await res.json().catch(() => ({}));
+      if (!res.ok || cfg.error) throw new Error(cfg.error || ('HTTP ' + res.status));
+    }).catch((err) => {
+      showBanner('实时字幕的显示方式没存下来：' + err.message, { kind: 'error', autoHide: 4000 });
+    });
+  }
+
+  (function initYdBi() {
+    const seg = $('ydBiSeg');
+    if (!seg) return;
+    seg.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-bi]') : null;
+      if (!btn) return;
+      const on = btn.dataset.bi === 'on';
+      if (on === ydBiMode) return;
+      ydBiApply(on);
+      ydBiPersist(on);
+    });
+  })();
+
+  function ydUrl() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    // 本地·流式：PCM 进本机流式模型（不联网、不翻译）；有道：mode=youdao
+    const mode = ydLocalStream() ? 'local' : 'youdao';
+    return proto + '//' + location.host + '/api/asr-stream?mode=' + mode;
+  }
+
+  function ydState(text, cls) {
+    const el = $('ydLiveState');
+    if (el) el.textContent = text;
+    const box = $('ydLive');
+    if (box) {
+      box.classList.toggle('is-live', cls === 'live');
+      box.classList.toggle('is-err', cls === 'err');
+    }
+  }
+
+  // 识别方式切到本地 15 秒切片时整条实时字幕都不出现；切回流式立即恢复（不重连）
+  // 显示条件集中在这里：记录页 + 正在录音 + 未暂停 + 流式模式 + 没有遮挡弹窗/面板。
+  function ydOverlayOpen() {
+    const ids = ['modal', 'setupModal', 'courseModal', 'resumeModal',
+      'historyModal', 'notesModal', 'cameraPanel', 'screenPanel', 'phonePanel'];
+    return ids.some((id) => {
+      const el = $(id);
+      return !!el && !el.classList.contains('hidden');
+    });
+  }
+
+  function shouldShowLiveSub() {
+    if (!ydLiveMode()) return false;          // 本地·15 秒切片：不显示
+    if (!running || paused) return false;     // 未录音 / 暂停 / 收尾中
+    if (currentView !== 'log') return false;  // 处理页（整理/翻译/笔记/历史）
+    if (ydOverlayOpen()) return false;        // 设置 / 拍板书 / 截图 / 手机图片等遮挡
+    return true;
+  }
+
+  function ydSyncVisibility() {
+    const box = $('ydLive');
+    if (!box) return;
+    const on = shouldShowLiveSub();
+    box.classList.toggle('hidden', !on);
+    if (!on) {
+      if (box.classList.contains('is-show')) ydSuppressed = true;
+      clearTimeout(ydSubTimer);
+      ydSubTimer = 0;
+      box.classList.remove('is-show');
+      return;
+    }
+    if (!ydSuppressed) return;
+    ydSuppressed = false;
+    const text = ($('ydSubSrc').textContent || '').trim();
+    if (!text) return;
+    box.classList.add('is-show');
+    // 恢复的可能是暂停前/切页前那句：给它一个固定停留时间，避免旧句常驻
+    ydSubTimer = setTimeout(() => {
+      const b = $('ydLive');
+      if (b) b.classList.remove('is-show');
+    }, YD_HOLD_MS);
+  }
+
+  function ydPanelMode(on) {
+    const box = $('ydLive');
+    if (!box) return;
+    if (!on) {
+      box.classList.add('hidden');
+      ydPanelReset();
+      ydState('', '');
+      return;
+    }
+    ydSyncVisibility();
+  }
+
+  function ydPanelReset() {
+    clearTimeout(ydSubTimer);
+    ydSubTimer = 0;
+    ydCurSeg = null;
+    ydSuppressed = false;
+    const src = $('ydSubSrc');
+    const tr = $('ydSubTr');
+    const box = $('ydLive');
+    if (src) src.textContent = '';
+    if (tr) { tr.textContent = ''; tr.classList.add('hidden'); }
+    if (box) box.classList.remove('is-show', 'is-final', 'is-partial', 'is-err', 'is-idle', 'is-dup');
+  }
+
+  // 窄条显示：holdMs=0 表示这一句还没定稿，先常驻；final 后按 1.8s 淡出
+  function ydSubShow(holdMs) {
+    if (!shouldShowLiveSub()) { ydSyncVisibility(); return; }
+    const box = $('ydLive');
+    if (!box) return;
+    box.classList.remove('hidden');
+    box.classList.add('is-show');
+    clearTimeout(ydSubTimer);
+    ydSubTimer = 0;
+    if (holdMs) {
+      ydSubTimer = setTimeout(() => {
+        const b = $('ydLive');
+        if (b) b.classList.remove('is-show');
+      }, holdMs);
+    }
+  }
+
+  function ydSubHideSoon(ms) {
+    clearTimeout(ydSubTimer);
+    ydSubTimer = setTimeout(() => {
+      const b = $('ydLive');
+      if (b) b.classList.remove('is-show');
+    }, ms);
+  }
+
+  // 中文课上同传也是「中→中」：译文就是原文，两行完全一样，白占一行。
+  // 归一化（去首尾空白、合并连续空白、去掉常见句末标点）后相同，就只留原文一行。
+  const YD_TAIL_PUNCT = /[\s.,!?;:，。！？；：、…·"'“”‘’（）()\[\]【】《》<>～~—–-]+$/;
+  function ydNormText(s) {
+    return String(s == null ? '' : s).replace(/\s+/g, ' ').trim().replace(YD_TAIL_PUNCT, '').trim();
+  }
+  function ydSameText(src, tr) {
+    const a = ydNormText(src);
+    const b = ydNormText(tr);
+    return a === b;             // 只差首尾空白/连续空白/句末标点时也算同一句
+  }
+
+  // ------------------------------------------------------------ 实时纠错（本地 15 秒 / 本地流式）
+  // 本地流式：final 句入队，只替换实时字幕显示；15 秒正式段仍走 ASR 原文。
+  // 本地 15 秒：每段识别结果入同一串行队列，成功后同时改转写行和 segments 里的 text
+  // （保存/转写稿跟着用纠错后的文字）。失败/超时保留原文，不重试、不弹窗、不挡后续段。
+  // 两类队列各用各的代次，停止/暂停只作废实时字幕，不把 15 秒已定稿的纠错扔掉。
+  const LIVE_FIX_TIMEOUT_MS = 4500;
+  const liveFixQueue = [];
+  const liveFixSeen = new Set();
+  let liveFixBusy = false;
+  let liveFixCurrent = null;
+  let liveFixEpoch = 0;          // 本地·流式实时字幕代次
+  let liveFixLocalEpoch = 0;     // 本地 15 秒正式段代次
+  let liveFixFailUntil = 0;      // 失败提示展示截止时间（ms 时间戳）
+  let liveFixFailTimer = 0;
+  let liveFixBatchFail = false;  // 本轮队列里是否有句子纠错失败
+
+  function liveFixModeOk() {
+    return activeMode === 'local' || activeMode === 'stream';
+  }
+
+  function liveFixEnabled() {
+    return liveFixModeOk() && liveFixOn;
+  }
+
+  function liveFixReset(kind) {
+    const local = kind === 'local';
+    if (local) liveFixLocalEpoch += 1;
+    else liveFixEpoch += 1;
+    for (let i = liveFixQueue.length - 1; i >= 0; i -= 1) {
+      const item = liveFixQueue[i];
+      if ((item.kind === 'local') === local) liveFixQueue.splice(i, 1);
+    }
+    const prefix = local ? 'local|' : 'stream|';
+    for (const key of Array.from(liveFixSeen)) {
+      if (key.startsWith(prefix)) liveFixSeen.delete(key);
+    }
+    renderLiveFixBadge();
+  }
+
+  function liveFixAlive(item) {
+    if (!liveFixOn) return false;
+    if (item.kind === 'local') return item.epoch === liveFixLocalEpoch;
+    return activeMode === 'stream' && item.epoch === liveFixEpoch;
+  }
+
+  function liveFixEnqueue(seg, text, target) {
+    if (!liveFixEnabled()) return;
+    const raw = String(text || '').trim();
+    if (!raw) return;
+    const local = !!(target && target.rec);
+    const kind = local ? 'local' : 'stream';
+    const epoch = local ? liveFixLocalEpoch : liveFixEpoch;
+    const id = local ? `t${target.rec.at || target.rec.seq || 0}` : `s${Number(seg) || 0}`;
+    const key = `${kind}|${id}|${raw}`;
+    if (liveFixSeen.has(key)) return;
+    liveFixSeen.add(key);
+    liveFixQueue.push({ kind, seg: Number(seg) || 0, raw, epoch, target: target || null });
+    pumpLiveFix();
+  }
+
+  function liveFixPendingCount(kind = 'local') {
+    let n = 0;
+    for (const item of liveFixQueue) if (item.kind === kind) n += 1;
+    if (liveFixBusy && liveFixCurrent && liveFixCurrent.kind === kind) n += 1;
+    return n;
+  }
+
+  async function waitForLiveFixIdle(maxMs = 9000, onTick) {
+    const t0 = Date.now();
+    while (liveFixPendingCount('local') > 0) {
+      if (Date.now() - t0 >= maxMs) return false;
+      if (onTick) onTick(liveFixPendingCount('local'));
+      await sleep(150);
+    }
+    return true;
+  }
+
+  // 录音中的纠错状态徽标（转写工具条里）：空闲 / 纠错中… / 失败短暂提示；关闭或非本地模式隐藏
+  function liveFixClearFail() {
+    liveFixFailUntil = 0;
+    if (liveFixFailTimer) {
+      clearTimeout(liveFixFailTimer);
+      liveFixFailTimer = 0;
+    }
+  }
+
+  function liveFixFailureBriefly() {
+    liveFixFailUntil = Date.now() + 2000;
+    if (liveFixFailTimer) clearTimeout(liveFixFailTimer);
+    liveFixFailTimer = setTimeout(() => {
+      liveFixFailTimer = 0;
+      liveFixFailUntil = 0;
+      renderLiveFixBadge();
+    }, 2000);
+    renderLiveFixBadge();
+  }
+
+  function liveFixBadgeInfo() {
+    if (!running || !liveFixModeOk() || !liveFixOn) return { show: false, text: '', cls: '' };
+    if (liveFixBusy || liveFixQueue.length) return { show: true, text: '纠错中…', cls: 'is-busy' };
+    if (liveFixFailUntil > Date.now()) return { show: true, text: '纠错失败，已用原文', cls: 'is-fail' };
+    return { show: true, text: 'DeepSeek 纠错：开', cls: '' };
+  }
+
+  function renderLiveFixBadge() {
+    const el = $('liveFixBadge');
+    const txt = $('liveFixBadgeText');
+    if (!el || !txt) return;
+    const info = liveFixBadgeInfo();
+    el.classList.toggle('hidden', !info.show);
+    el.classList.toggle('is-busy', info.cls === 'is-busy');
+    el.classList.toggle('is-fail', info.cls === 'is-fail');
+    txt.textContent = info.show ? info.text : '';
+  }
+
+  function liveFixDisplay(seg, raw, fixed) {
+    if (!liveFixEnabled() || activeMode !== 'stream' || !fixed) return;
+    if ((Number(seg) || 0) !== (Number(ydCurSeg) || 0)) return;
+    const box = $('ydLive');
+    const src = $('ydSubSrc');
+    if (!box || !src) return;
+    if (!box.classList.contains('is-final') || src.textContent !== raw) return;
+    src.textContent = fixed;
+    // 纠错可能比 final 慢；只要这句还是当前句，就给替换后的文字留足停留时间
+    ydSubShow(YD_HOLD_MS);
+  }
+
+  function liveFixApplyLocal(item, fixed) {
+    const target = item.target || {};
+    const rec = target.rec;
+    if (!rec) return;
+    // 行和段数据一起改；这段文字已经被改过（不是原文）就别覆盖
+    if (String(rec.text || '').trim() !== item.raw) return;
+    rec.text = fixed;
+    if (target.rowEl && target.rowEl.isConnected) setRowText(target.rowEl, fixed);
+    // 草稿/恢复副本同步更新；保存仍走原有流程
+    if (segments.includes(rec)) {
+      persistSession();
+      syncNotesButton();
+      updateStats();
+    }
+  }
+
+  async function pumpLiveFix() {
+    if (liveFixBusy) return;
+    liveFixBusy = true;
+    liveFixBatchFail = false;
+    liveFixClearFail();
+    renderLiveFixBadge();
+    try {
+      while (liveFixQueue.length) {
+        const item = liveFixQueue.shift();
+        liveFixCurrent = item;
+        if (!liveFixAlive(item)) { liveFixCurrent = null; continue; }
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), LIVE_FIX_TIMEOUT_MS);
+        let fixed = '';
+        let ok = false;
+        try {
+          const res = await fetch('/api/live-fix', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: item.raw }),
+            signal: ctrl.signal,
+            cache: 'no-store',
+          });
+          const data = await res.json().catch(() => null);
+          if (res.ok && data && data.ok && typeof data.text === 'string') {
+            fixed = data.text.trim();
+            ok = true;
+          }
+        } catch (_) {
+          fixed = '';         // 失败/超时：保留原文，不重试、不弹窗
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!ok && liveFixAlive(item)) liveFixBatchFail = true;
+        if (fixed && liveFixAlive(item)) {
+          if (item.kind === 'local') liveFixApplyLocal(item, fixed);
+          else liveFixDisplay(item.seg, item.raw, fixed);
+        }
+        liveFixCurrent = null;
+      }
+    } finally {
+      liveFixCurrent = null;
+      liveFixBusy = false;
+      if (liveFixBatchFail) {
+        liveFixBatchFail = false;
+        liveFixFailureBriefly();
+      } else {
+        renderLiveFixBadge();
+      }
+    }
+  }
+
+  function ydRender(msg) {
+    if (!msg || !msg.type || !ydLiveMode()) return;
+    if (msg.type === 'started') { ydState('已连接', 'live'); return; }
+    const box = $('ydLive');
+    const src = $('ydSubSrc');
+    const trEl = $('ydSubTr');
+    const localOnly = ydLocalStream();
+    if (localOnly && trEl) { trEl.textContent = ''; trEl.classList.add('hidden'); }
+    if (msg.type === 'error') {
+      const code = String(msg.errorCode || '').trim();
+      const idle = code === '901210' || /空闲超时|静音超时/.test(String(msg.msg || ''));
+      if (idle) {
+        // 静音超时是「没声音」不是故障：不写红字，灰一档提示一下就收
+        ydSilentClose = true;
+        ydState('静音超时，已暂停', '');
+        if (box) { box.classList.remove('is-err'); box.classList.add('is-idle'); }
+        if (src) src.textContent = '静音超时，已暂停';
+        if (trEl) { trEl.textContent = ''; trEl.classList.add('hidden'); }
+        ydSubShow(2200);
+        return;
+      }
+      ydState('已断开', 'err');
+      if (box) { box.classList.add('is-err'); box.classList.remove('is-idle'); }
+      if (src) {
+        src.textContent = (msg.errorCode && msg.errorCode !== '0' ? `[${msg.errorCode}] ` : '')
+          + (msg.msg || '实时字幕断了');
+      }
+      if (trEl) { trEl.textContent = ''; trEl.classList.add('hidden'); }
+      ydSubShow(2600);
+      return;
+    }
+    const text = String(msg.text || '').trim();
+    const tr = String(msg.translation || '').trim();
+    if (!text && !tr) return;
+    const seg = Number(msg.segId) || 0;
+    // 新的一句：直接替换旧内容，绝不往上堆历史
+    if (seg !== ydCurSeg) {
+      ydCurSeg = seg;
+      if (trEl) { trEl.textContent = ''; trEl.classList.add('hidden'); }
+      if (box) box.classList.remove('is-err', 'is-idle', 'is-dup');
+    }
+    if (src) src.textContent = text || '…';
+    const trDupe = ydSameText(text, tr);
+    if (trEl) {
+      trEl.textContent = tr;
+      trEl.classList.toggle('hidden', !tr || trDupe);
+    }
+    if (box) {
+      box.classList.toggle('is-dup', trDupe);
+      box.classList.toggle('is-final', msg.type === 'final');
+      box.classList.toggle('is-partial', msg.type === 'partial');
+    }
+    ydSubShow(msg.type === 'final' ? YD_HOLD_MS : 0);
+    // partial 不送；只有本地·流式的 final 才入纠错队列（停了/暂停后尾包不再花额度）
+    if (msg.type === 'final' && localOnly && liveFixEnabled() && running && !paused) {
+      liveFixEnqueue(seg, text);
+    }
+  }
+
+  function ydStart() {
+    if (!ydLiveMode() || ydWs) return;
+    ydClosedByStop = false;
+    ydSilentClose = false;
+    liveFixReset('stream');
+    ydPanelMode(true);
+    ydPanelReset();
+    ydPhase = 0;
+    ydFill = 0;
+    ydPcm = new Int16Array(YD_FRAME_SAMPLES);
+    ydState('连接中…', '');
+    let ws;
+    try {
+      ws = new WebSocket(ydUrl());
+    } catch (err) {
+      ydState('连不上本机服务', 'err');
+      return;
+    }
+    ws.binaryType = 'arraybuffer';
+    ydWs = ws;
+    ydOpen = false;
+    ws.onopen = () => { ydOpen = true; };
+    ws.onmessage = (ev) => {
+      let msg = null;
+      try { msg = JSON.parse(ev.data); } catch (_) { msg = null; }
+      ydRender(msg);
+    };
+    ws.onerror = () => { if (!ydClosedByStop) ydState('连接出错', 'err'); };
+    ws.onclose = () => {
+      const wasOpen = ydOpen;
+      if (ydWs === ws) { ydWs = null; ydOpen = false; }
+      if (ydClosedByStop || ydSilentClose || ws.__ltSilentClose || !wasOpen) return;
+      // 录着录着断了才提示；正常停止由 ydStop() 负责
+      if (running && !paused) ydState('已断开 · 正式稿不受影响', 'err');
+    };
+  }
+
+  // 录音中「本地·流式 → 本地·15 秒」：立刻断开 WS、收起字幕；15 秒上传和录音不动
+  function ydCloseForModeSwitch() {
+    const ws = ydWs;
+    ydWs = null;
+    ydOpen = false;
+    ydFill = 0;
+    ydClosedByStop = true;
+    if (ws) {
+      ws.__ltSilentClose = true;
+      try { ws.close(); } catch (_) {}
+    }
+    liveFixReset('stream');
+    ydPanelMode(false);
+  }
+
+  function ydSendSample(s) {
+    ydPcm[ydFill++] = s < -1 ? -32768 : (s > 1 ? 32767 : (s * 32767) | 0);
+    if (ydFill < YD_FRAME_SAMPLES) return;
+    ydFill = 0;
+    if (!ydWs || ydWs.readyState !== 1) return;
+    try { ydWs.send(ydPcm.buffer.slice(0)); } catch (_) {}
+  }
+
+  function ydPush(data, rate) {
+    if (!ydLiveMode() || !ydOpen || !ydWs || !ydPcm) return;
+    // 任意采样率 → 16k：线性插值；相位跨块保留，块与块之间不会每隔 85ms 抖一下
+    const ratio = (Number(rate) || 48000) / 16000;
+    let p = ydPhase;
+    while (p < data.length - 1) {
+      const i = p | 0;
+      const f = p - i;
+      ydSendSample(data[i] * (1 - f) + data[i + 1] * f);
+      p += ratio;
+    }
+    ydPhase = Math.max(0, p - data.length);
+  }
+
+  function ydStop(note) {
+    const ws = ydWs;
+    const wasOpen = ydOpen;
+    ydWs = null;
+    ydOpen = false;
+    ydClosedByStop = true;
+    ydFill = 0;
+    if (ws) {
+      try {
+        if (wasOpen) {
+          ws.send(JSON.stringify({ end: 'true' }));   // 让有道吐最后一句
+          setTimeout(() => { try { ws.close(); } catch (_) {} }, 1200);
+        } else {
+          ws.close();
+        }
+      } catch (_) {
+        try { ws.close(); } catch (_) {}
+      }
+    }
+    liveFixReset('stream');   // 实时字幕停了/暂停就别再为剩下的句子花额度；15 秒正式段不受影响
+    if (!ydLiveMode()) return;
+    if (note) ydState(note, '');
+    ydSubHideSoon(1200);      // 收尾后让最后一句自然淡出，不留一条常驻
+  }
+
+  // 设置里的「测试连接」/ 显示隐藏 appSecret
+  (function initYdUi() {
+    const eye = $('btnYdEye');
+    if (eye && $('cfgYdSecret')) {
+      eye.addEventListener('click', () => {
+        const inp = $('cfgYdSecret');
+        const show = inp.type === 'password';
+        inp.type = show ? 'text' : 'password';
+        eye.textContent = show ? '隐藏' : '显示';
+        eye.setAttribute('aria-label', show ? '隐藏 appSecret' : '显示 appSecret');
+      });
+    }
+    const testBtn = $('btnYdTest');
+    if (!testBtn) return;
+    testBtn.addEventListener('click', async () => {
+      const out = $('cfgYdTestState');
+      const setOut = (text, cls) => {
+        if (!out) return;
+        out.className = 'cfg-ydnote' + (cls ? ' ' + cls : '');
+        out.textContent = text;
+      };
+      const payload = {
+        appkey: $('cfgYdKey') ? $('cfgYdKey').value.trim() : '',
+        secret: $('cfgYdSecret') ? $('cfgYdSecret').value.trim() : '',
+        translate: !!($('optYdTranslate') && $('optYdTranslate').checked),
+        model: $('cfgYdModel') ? $('cfgYdModel').value : 'fast',
+      };
+      testBtn.disabled = true;
+      setOut('正在连接有道…', '');
+      try {
+        const res = await fetch('/api/asr-test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+          const label = data.model === 'multi-lang-stream-v1' ? '准确模型' : '快速模型';
+          setOut(`连接成功（${label}）`, 'ok');
+          showBanner(`连接成功（${label}）`, { kind: 'success', autoHide: 2600 });
+        } else {
+          // 错误码 + 中文文案一起给：108 应用ID无效 / 202 签名错误 / 401 欠费……
+          const code = data.errorCode ? `错误码 ${data.errorCode}：` : '';
+          setOut(code + (data.msg || data.error || ('HTTP ' + res.status)), 'err');
+        }
+      } catch (err) {
+        setOut('测试失败：' + (err.message || err), 'err');
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+  })();
+
   // 把服务端给的配置贴到界面上（页面注入和 /api/config 两条路共用）
   function applyConfig(cfg) {
     segSeconds = Number(cfg.segment_seconds) || 6;
     currentLang = cfg.language || 'zh';
     checkHealth();
+    setAsrMode(cfg.asr_mode === 'cloud' ? 'cloud'
+      : (cfg.asr_mode === 'youdao' ? 'youdao'
+        : (cfg.asr_mode === 'stream' ? 'stream' : 'local')), cfg.asr_local || {});
+    // 本地·流式模型状态：页面配置里已带一份，下载中的轮询后续刷新
+    if (cfg.asr_stream) renderStreamModel(cfg.asr_stream);
+    // 有道那三个字段：输入框永远留空，用 placeholder 显示掩码（secret 不出服务端）
+    if ($('cfgYdKey')) {
+      $('cfgYdKey').value = '';
+      $('cfgYdKey').placeholder = cfg.has_yd
+        ? `已设置 ${cfg.yd_appkey_hint || ''}（留空不改）` : '有道应用 ID';
+    }
+    if ($('cfgYdSecret')) {
+      $('cfgYdSecret').value = '';
+      $('cfgYdSecret').type = 'password';
+      $('cfgYdSecret').placeholder = cfg.has_yd
+        ? `已设置 ${cfg.yd_secret_hint || ''}（留空不改）` : '留空不改';
+    }
+    if ($('btnYdEye')) $('btnYdEye').textContent = '显示';
+    if ($('cfgYdModel')) $('cfgYdModel').value = cfg.yd_model === 'accurate' ? 'accurate' : 'fast';
+    ydBiApply(cfg.yd_translate !== false);
     $('cfgBaseUrl').value = cfg.base_url || '';
     $('cfgModel').value = cfg.model || '';
     $('cfgSeg').value = cfg.segment_seconds || 6;
@@ -3704,13 +5799,25 @@
     $('cfgInbox').value = cfg.obsidian_inbox || '';
     const ka = $('optKeepAudio');
     if (ka) ka.checked = !!cfg.keep_audio;
+    const dz = $('optDiarize');
+    if (dz) dz.checked = !!cfg.diarize;
+    setDiarizeEnabled(!!cfg.diarize);
+    liveFixOn = cfg.live_fix === true;
+    const lf = $('optLiveFix');
+    if (lf) lf.checked = liveFixOn;
+    renderLiveFixBadge();
     notesReady = !!cfg.has_notes_key;
     window.__ver = cfg.version || '';
     window.__build = cfg.build || '';
     const verEl = $('appVer');
     if (verEl) verEl.textContent = 'v' + (cfg.version || '1.4.0');
     const stamp = cfg.build ? ' · 构建 ' + cfg.build : '';
-    elFoot.textContent = '录音在本机切片后只发给识别接口' + stamp;
+    elFoot.textContent = ({
+      local: '录音在本机切片后只在本机识别，不出这台电脑',
+      cloud: '录音在本机切片后只发给识别接口',
+      youdao: '实时字幕走有道云；正式稿仍在本机切片识别',
+      stream: '实时字幕在本机流式识别（离线）；正式稿仍在本机 15 秒切片',
+    }[asrMode] || '') + stamp;
     const inboxName = (cfg.obsidian_inbox || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
     const scopeEl = $('scopeText');
     if (scopeEl) scopeEl.textContent = inboxName ? `存入 ${inboxName}` : '存入本地 sessions';
@@ -3719,6 +5826,14 @@
       : 'sk-...（留空表示不修改）';
     // 落盘位置 / 缺 KEY 提示都从这里取
     lastCfg = cfg;
+    const logTip = $('cfgLogTip');
+    if (logTip) {
+      const dir = String(cfg.data_dir || '').replace(/[\\/]+$/, '');
+      const sep = dir && dir.indexOf('/') >= 0 && dir.indexOf('\\') < 0 ? '/' : '\\';
+      logTip.textContent = dir
+        ? `出问题可把 ${dir}${sep}logs${sep} 下的 server.log / client.log / problem.log 发我`
+        : '出问题可把 logs 下的 server.log / client.log / problem.log 发我';
+    }
     fillSaveMap('setup', cfg);
     fillSaveMap('cfg', cfg);
     // 向导里的接口地址 / 收件箱：跟着配置走，用户改过就不覆盖
@@ -3752,24 +5867,28 @@
 
   // 配置加载时只清「连不上/配置」类提示，别把「已接回上次记录」「服务已恢复」顺手抹掉
   function clearStaleConfigBanner() {
-    const t = (elBanner.textContent || '').trim();
+    const box = elBanner.querySelector('.banner-text');
+    const t = ((box && box.textContent) || '').trim();
     if (!t) return;
     if (/KEY|配置|连不上|没连上|本地服务|file:\/\/|服务没响应/.test(t)) hideBanner();
   }
 
   async function loadConfig() {
     if (window.__BOOT_CONFIG) {
-      // 页面里已经带了配置：直接用，不发请求
+      // 页面里已经带了配置：直接用，不发请求。
+      // 只用一次：之后（比如保存设置后）再调必须去问服务端，别拿开机快照糊弄。
+      const boot = window.__BOOT_CONFIG;
+      window.__BOOT_CONFIG = null;
       configFailures = 0;
       configLoaded = true;
       clearInterval(configRetryTimer);
       clearStaleConfigBanner();
-      applyConfig(window.__BOOT_CONFIG);
+      applyConfig(boot);
       return;
     }
     if (location.protocol === 'file:') {
       showBanner('你是用「本地文件方式」打开的页面（地址栏以 file:// 开头），这种打开方式连不上本地服务。'
-        + '请改成在浏览器输入 http://127.0.0.1:8787 打开。');
+        + '请改成在浏览器输入 http://127.0.0.1:8787 打开。', { kind: 'error', sticky: true });
       setModeText('请用 http 打开', 'warn');
       return;
     }
@@ -3792,7 +5911,8 @@
         setTimeout(loadConfig, 700 * configFailures);
         return;
       }
-      showBanner('读不到本地配置，服务端可能没启动。正在后台重连，服务起来后会自动恢复。');
+      showBanner('读不到本地配置，服务端可能没启动。正在后台重连，服务起来后会自动恢复。',
+        { kind: 'error', sticky: true });
       setModeText('等待本地服务', 'warn');
       clearInterval(configRetryTimer);
       configRetryTimer = setInterval(() => {
@@ -3894,6 +6014,7 @@
 
   async function saveConfig() {
     const body = {
+      asr_mode: asrMode,
       base_url: $('cfgBaseUrl').value,
       model: $('cfgModel').value,
       segment_seconds: Number($('cfgSeg').value) || 6,
@@ -3902,11 +6023,24 @@
       notes_base_url: $('cfgNotesUrl').value,
       notes_model: $('cfgNotesModel').value,
       obsidian_inbox: $('cfgInbox').value.trim(),   // 空串 = 清空收件箱，笔记回到 sessions/
+      diarize: !!($('optDiarize') && $('optDiarize').checked),
+      // 有道：输入框留空 = 不修改（跟 KEY 一样的规则），别把已存的覆盖成空
+      yd_translate: !!($('optYdTranslate') && $('optYdTranslate').checked),
+      yd_model: $('cfgYdModel') ? ($('cfgYdModel').value || 'fast') : 'fast',
+      live_fix: !!($('optLiveFix') && $('optLiveFix').checked),
     };
     const key = $('cfgKey').value.trim();
     if (key) body.api_key = key;
     const nkey = $('cfgNotesKey').value.trim();
     if (nkey) body.notes_api_key = nkey;
+    if ($('cfgYdKey')) {
+      const yk = $('cfgYdKey').value.trim();
+      if (yk) body.yd_appkey = yk;
+    }
+    if ($('cfgYdSecret')) {
+      const ys = $('cfgYdSecret').value.trim();
+      if (ys) body.yd_secret = ys;
+    }
     let res;
     try {
       res = await fetch('/api/config', {
@@ -3929,12 +6063,55 @@
     $('cfgNotesKey').value = '';
     $('modal').classList.add('hidden');
     hideBanner();
-    await loadConfig();
+    // 用这次保存的回包刷新界面：loadConfig() 会命中页面里注入的 __BOOT_CONFIG（旧快照），
+    // 保存完再读会显示成保存前的值（识别方式也会被拨回去），必须用回包。
+    const wasLiveFix = liveFixOn;
+    applyConfig(cfg);
     checkHealth();
     elFoot.textContent = '设置已保存。';
+    // 录音中切换识别方式：要立刻生效；不需要提示时返回 null
+    const modeNotice = await applyRecordingModeChange();
+    const uiMode = liveFixUiMode();
+    if (modeNotice) {
+      showBanner(modeNotice.text, { kind: modeNotice.kind, autoHide: modeNotice.autoHide });
+    } else if (!wasLiveFix && liveFixOn && (uiMode === 'local' || uiMode === 'stream')) {
+      // 实时纠错开关变化给一条 info 横幅（3 秒自动收）
+      showBanner('实时纠错已开启（DeepSeek）：本地识别的转写文字会自动校正', { kind: 'info', autoHide: 3000 });
+    } else if (wasLiveFix && !liveFixOn) {
+      showBanner('实时纠错已关闭', { kind: 'info', autoHide: 3000 });
+    }
   }
 
   // ------------------------------------------------------------ 事件绑定
+
+  $('btnAnnotation').addEventListener('click', (event) => {
+    if (annotationEdit?.trigger === event.currentTarget) closeAnnotationEditor(true);
+    else openAnnotationEditor(null, event.currentTarget);
+  });
+  $('btnAnnotationCancel').addEventListener('click', () => closeAnnotationEditor(true));
+  $('annotationEditor').addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !event.isComposing) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAnnotationEditor(true);
+    }
+  });
+  $('annotationEditor').addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!annotationEdit || annotationEdit.session !== sessionId || annotationSessionClosed
+      || mainState === 'busy' || resumeBusy) return;
+    const input = $('annotationText');
+    const { id, offsetMs, originalText, initialValue } = annotationEdit;
+    const text = originalText !== undefined && input.value === initialValue ? originalText : input.value;
+    if (!text.trim()) { input.focus(); return; }
+    const item = { id, offsetMs, text };
+    const next = annotations.some((entry) => entry.id === id)
+      ? annotations.map((entry) => entry.id === id ? item : entry)
+      : [...annotations, item];
+    closeAnnotationEditor();
+    updateAnnotations(next, id);
+    $('btnAnnotation').focus();
+  });
 
   if (btnMain) {
     btnMain.addEventListener('click', () => {
@@ -3985,7 +6162,7 @@
   // ------------------------------------------------------------ 下载
 
   async function downloadDoc(path) {
-    if (!path) { showBanner('没有可下载的文件。'); return; }
+    if (!path) { showBanner('没有可下载的文件。', { kind: 'info' }); return; }
     try {
       const res = await fetch('/api/doc?path=' + encodeURIComponent(path));
       const data = await res.json();
@@ -4002,7 +6179,7 @@
       setTimeout(() => URL.revokeObjectURL(url), 3000);
       elFoot.textContent = `已下载 ${name}`;
     } catch (err) {
-      showBanner(`下载失败：${err.message}`);
+      showBanner(`下载失败：${err.message}`, { kind: 'error', sticky: true });
     }
   }
 
@@ -4055,6 +6232,7 @@
         + regen
         + '</button>';
     }).join('');
+    syncSelectedFile();
     updateJobsHeader();
   }
 
@@ -4157,11 +6335,17 @@
     if (railJobs) railJobs.classList.toggle('on', view === 'jobs');
     sheetTabs.forEach((t) => t.classList.toggle('active', t.dataset.view === view));
     const showJobs = view === 'jobs';
+    if (!showJobs) {
+      docController?.abort();
+      docStatus('');
+    }
+    if (showJobs) closeAnnotationEditor();
     jobsPanel.classList.toggle('hidden', !showJobs);
     elTranscript.classList.toggle('hidden', showJobs);
     const left = document.querySelector('.left');
     if (left) left.classList.toggle('view-jobs', showJobs);
     if (showJobs) loadFiles();
+    ydSyncVisibility();                // 处理页隐藏；切回记录页且仍在录音时恢复
   }
 
   function renderJobs() {
@@ -4286,15 +6470,17 @@
     el.classList.remove('busy', 'ok');
   }
 
-  async function submitBackgroundNotes(info, job) {
+  async function submitBackgroundNotes(info, job, transcriptPath) {
     const id = 'j' + window.crypto.randomUUID();
     const payload = {
       title: info.title,
+      transcriptSource: transcriptPath,
       duration: fmtClock((info.durationSec || 0) * 1000),
       segments: (info.merged || []).map((s) => ({
         time: s.time, text: s.text, tr: s.tr || '', spk: Number(s.spk) || 0,
       })),
       shots: info.shots || [],
+      annotations: info.annotations,
       job: id,
       background: true,
     };
@@ -4326,7 +6512,7 @@
         if (text && pct != null) updateJob(job, { detail: text, pct });
         else if (text) updateJob(job, { detail: text });
       });
-      removeDraft(title, job.draftSessionId);
+      markSessionDone(job.draftSessionId, title);
       updateJob(job, {
         status: 'done', pct: 100,
         detail: '讲稿和笔记已生成',
@@ -4348,17 +6534,18 @@
   async function retryDraftJob(job) {
     if (!job || job.status === 'running') return;
     const title = job.draftTitle || job.title.replace(/^后台整理\s*/, '');
-    const d = draftFor(title, job.draftSessionId) || draftFor(title);
+    const d = draftFor(title, job.draftSessionId);
     if (!d || !draftCount(d)) {
-      showBanner('这份草稿已经不在了，到「处理」里用转写稿重新整理。');
+      showBanner('这份草稿已经不在了，到「处理」里用转写稿重新整理。', { kind: 'warning', sticky: true });
       return;
     }
-    const merged = mergeForNotes([], title, d);
+    const merged = mergeForNotes([], title, d, draftLessonScope(d));
     const info = {
       title,
       draft: d,
       durationSec: Math.max(Number(d.recordedSec) || 0, merged.durationSec || 0),
       merged: merged.segments,
+      annotations: merged.annotations,
       shots: merged.shots || d.shots || [],
     };
     job.status = 'running';
@@ -4368,15 +6555,22 @@
     job.draftSessionId = job.draftSessionId || d.sessionId;
     renderJobs();
     try {
-      const id = await submitBackgroundNotes(info, job);
-      updateJob(job, { serverJob: id, detail: '后台整理中…', pct: 2 });
+      const saved = await saveTranscriptForInfo({ ...info, session: d.sessionId });
+      if (!saved.ok) throw new Error(saved.error);
+      if (!info.merged.length) {
+        markSessionDone(d.sessionId, title);
+        updateJob(job, { status: 'done', pct: 100, detail: '批注已存入转写稿', transcript: saved.path });
+        return;
+      }
+      const id = await submitBackgroundNotes(info, job, saved.path);
+      updateJob(job, { serverJob: id, transcript: saved.path, detail: '后台整理中…', pct: 2 });
       watchBackgroundJob(job, id, title);
     } catch (err) {
       updateJob(job, {
         status: 'error', detail: '提交失败：' + String(err.message || err).slice(0, 50),
         retryable: true, draftTitle: title,
       });
-      showBanner('后台整理没提交上，稍后再点「重试整理」。');
+      showBanner('后台整理没提交上，稍后再点「重试整理」。', { kind: 'error', sticky: true });
     }
   }
 
@@ -4606,24 +6800,6 @@
     ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => {
       window.addEventListener(ev, unlockAudio, { once: true, passive: true });
     });
-  }
-
-  // diag 面板：每 5 秒拉一次看门狗状态
-  function pollWatchdogForDiag() {
-    const tick = async () => {
-      try {
-        const res = await fetch('/api/watchdog');
-        const d = await res.json();
-        const state = d.enabled ? (d.strict ? '严格' : '宽松') : '关闭';
-        const last = d.last_check ? `${Math.round(d.since_check)}s 前` : '还没探过';
-        window.__watchdogText = `${state} · 失败 ${d.fails}/${d.threshold} · 上次 ${last} · `
-          + `空闲 ${Math.round(d.idle_for)}s · 间隔 ${Math.round(d.interval)}s · PID ${d.pid}`;
-      } catch (_) {
-        window.__watchdogText = '查询失败';
-      }
-    };
-    tick();
-    setInterval(tick, 5000);
   }
 
   function showChatter(line) {
@@ -4959,18 +7135,6 @@
     }
   }
 
-  // 从转写稿重新整理一份笔记
-  function parseTranscript(text) {
-    const out = [];
-    text.split(/\r?\n/).forEach((line) => {
-      const hit = /^\[(\d{1,3}:\d{2}(?::\d{2})?)\]\s*(.+)$/.exec(line.trim());
-      if (!hit) return;
-      if (hit[2].startsWith('↳')) return;
-      out.push({ time: hit[1], text: hit[2].trim() });
-    });
-    return out;
-  }
-
   // Submit once, then use short requests. A lost response must not generate a
   // second task, and a temporary disconnect must not discard a running task.
   async function localJson(url, options = {}, timeoutMs = 8000) {
@@ -4985,6 +7149,11 @@
         throw err;
       }
       return data;
+    } catch (err) {
+      if (url.indexOf('/api/notes') === 0) {
+        reportClientError('notes', err, `url=${url.split('?')[0]}`);
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -5036,7 +7205,7 @@
         if (text && pct != null) updateJob(job, { detail: text, pct });
         else if (text) updateJob(job, { detail: text });
       });
-      if (job.draftTitle) removeDraft(job.draftTitle, job.draftSessionId);
+      if (job.draftTitle) markSessionDone(job.draftSessionId, job.draftTitle);
       updateJob(job, { status: 'done', detail: '讲稿和笔记都已生成', pct: 100,
         article: data.article_path, notes: data.notes_path });
       renderDraftBar();
@@ -5069,12 +7238,12 @@
   async function startRegen(path, btn) {
     if (!path) return;
     if (currentDocPath !== path || !docText) await selectFile(path);
-    const segs = parseTranscript(docText);
-    if (!segs.length) {
-      showBanner('这份转写稿里没找到时间轴，没法重新整理。');
+    const header = currentDocPath === path ? docText.split(/\r?\n## /, 1)[0] : '';
+    if (/^- 片段数：\s*0[ \t]*$/m.test(header)) {
+      showBanner('这份稿子没有可整理的转写内容，批注已在转写稿中。', { kind: 'info' });
       return;
     }
-    const h1 = /^#\s+(.+)$/m.exec(docText);
+    const h1 = currentDocPath === path && /^#\s+(.+)$/m.exec(docText);
     const title = h1 ? h1[1].trim() : '课堂记录';
 
     const label = btn ? btn.textContent : '';
@@ -5088,7 +7257,7 @@
     hideBanner();
     beginProgress('正在整理讲稿和笔记…');
     try {
-      const data = await requestNotes({ title, segments: segs, job, source: path }, (d) => {
+      const data = await requestNotes({ job, source: path }, (d) => {
         const text = progressText(d);
         const pct = progressPct(d);
         if (pct != null) updateProgress(pct, text);
@@ -5107,21 +7276,21 @@
       hideBanner();
       await loadFiles();
       await selectFile(data.notes_path);
-      showBanner('已重新整理完成，同名旧文件已覆盖。', 6000);
+      showBanner('已重新整理完成，同名旧文件已覆盖。', { kind: 'success' });
     } catch (err) {
       reportClientError('regen', err, `path=${path}`);
       updateJob(uiJob, { status: 'error', detail: String((err && err.message) || err).slice(0, 40), pct: 100 });
       clearGlobalProgress();
       const netErr = !err || /Failed to fetch|NetworkError|load failed/i.test(String(err.message || err));
       if (netErr) {
-        showBanner('服务好像重启了，正在等它回来…', 0);
+        showBanner('服务好像重启了，正在等它回来…', { kind: 'info' });
         if (await waitForServer(45000)) {
-          showBanner('服务已恢复，请再点一次「重新整理」。', 8000);
+          showBanner('服务已恢复，请再点一次「重新整理」。', { kind: 'warning', sticky: true });
         } else {
-          showBanner('服务没有恢复，请双击桌面「课堂转写」图标重启。', 0);
+          showBanner('服务没有恢复，请双击桌面「课堂转写」图标重启。', { kind: 'error', sticky: true });
         }
       } else {
-        showBanner(`重新整理失败：${err.message}`);
+        showBanner(`重新整理失败：${err.message}`, { kind: 'error', sticky: true });
       }
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = label || '重新整理成笔记'; }
@@ -5155,6 +7324,7 @@
 
   function updateCamCount() {
     if (camCountEl) camCountEl.textContent = `${shots.length} 张`;
+    renderPhoneThumbs();      // 手机图片面板的计数 / 缩略图跟着同一个 shots 数组走
   }
 
   function camSetEmpty(title, sub) {
@@ -5438,6 +7608,7 @@
   function resetShots() {
     shots = [];
     updateCamCount();
+    renderShotRows();
     if (camNote) camNote.textContent = '截图会存进知识库附件，生成笔记时按时间插到对应章节';
   }
 
@@ -5612,9 +7783,12 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
-      shots.push({ sec: data.sec != null ? data.sec : sec, name: data.name, at: Date.now() });
+      const atSec = data.sec != null ? data.sec : sec;
+      shots.push({ sec: atSec, name: data.name, at: Date.now() });
       updateCamCount();
       persistSession();
+      renderShotRows();
+      showBanner('已拍照，插入到 ' + fmtMMSS(atSec), { kind: 'success', autoHide: 3000 });
       if (pendingShot === task) pendingShot = null;
       if (camNote) {
         camNote.textContent = `已存：${data.name}`;
@@ -5636,6 +7810,8 @@
   if ($('btnCamera')) {
     $('btnCamera').addEventListener('click', () => {
       if (!camPanel) return;
+      // 两个捕获面板互斥：开相机前先把屏幕截图关掉、释放捕获
+      if (screenShotOpen()) closeScreenShot();
       const hiding = camPanel.classList.toggle('hidden');
       if (hiding) {
         closeCamera();
@@ -5654,29 +7830,1382 @@
   if (camOpenBtn) camOpenBtn.addEventListener('click', openCamera);
   if (camShotBtn) camShotBtn.addEventListener('click', takeShot);
 
+  // ---------------------------------------------------------------- 手动框选截图
+  // 网课 / 视频课：截屏幕上的某一块，而不是拿摄像头拍屏幕。
+  const screenPanel = $('screenPanel');
+  const screenVideo = $('screenVideo');
+  const spStage = $('spStage');
+  const spFrame = $('spFrame');
+  const spSelect = $('spSelect');
+  const spSize = $('spSize');
+  const spHint = $('spHint');
+  const spTip = $('spTip');
+  const spDims = $('spDims');
+  const spWait = $('spWait');
+  const spCaptureBtn = $('spCapture');
+  const spCancelBtn = $('spCancel');
+  const spCloseBtn = $('spClose');
+  const btnScreenShot = $('btnScreenShot');
+
+  let screenStream = null;
+  let screenShotBusy = false;
+  let screenOpenToken = 0;      // 关掉面板时 +1，晚到的 getDisplayMedia 结果直接丢弃
+  let spSel = null;             // 选区：相对预览画面左上角的 CSS 像素 {x, y, w, h}
+  let spDrag = null;            // 正在拖拽：{x0, y0, pointerId}
+  let lastScreenShotMeta = null;
+
+  function screenShotOpen() {
+    return !!screenPanel && !screenPanel.classList.contains('hidden');
+  }
+
+  function stopScreenStream() {
+    if (screenStream) {
+      const stream = screenStream;
+      screenStream = null;
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+    }
+    if (screenVideo) {
+      screenVideo.srcObject = null;
+      delete screenVideo.dataset.live;
+    }
+  }
+
+  function spClearSelection() {
+    spSel = null;
+    spDrag = null;
+    if (spSelect) spSelect.classList.add('hidden');
+    if (spSize) spSize.textContent = '0 × 0';
+    if (spDims) spDims.textContent = '';
+    if (spCaptureBtn) {
+      spCaptureBtn.disabled = true;
+      spCaptureBtn.textContent = '截取';
+    }
+  }
+
+  function spFitFrame() {
+    if (!spFrame || !spStage || !screenVideo) return;
+    const vw = screenVideo.videoWidth;
+    const vh = screenVideo.videoHeight;
+    if (!vw || !vh) return;
+    const cs = getComputedStyle(spStage);
+    const availW = Math.max(80, spStage.clientWidth
+      - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0));
+    const availH = Math.max(60, spStage.clientHeight
+      - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0));
+    const scale = Math.min(availW / vw, availH / vh);
+    spFrame.style.width = Math.max(1, Math.floor(vw * scale)) + 'px';
+    spFrame.style.height = Math.max(1, Math.floor(vh * scale)) + 'px';
+  }
+
+  function spUpdateSelection() {
+    if (!spSelect) return;
+    if (!spSel || !spFrame) {
+      spSelect.classList.add('hidden');
+      return;
+    }
+    spSelect.classList.remove('hidden');
+    spSelect.style.left = spSel.x + 'px';
+    spSelect.style.top = spSel.y + 'px';
+    spSelect.style.width = spSel.w + 'px';
+    spSelect.style.height = spSel.h + 'px';
+    if (spSize) {
+      // 尺寸标签贴近选区，但别跑出画面
+      spSize.style.left = (spSel.x < 10 ? 4 : -1) + 'px';
+      spSize.style.top = (spSel.y < 28 ? 4 : -24) + 'px';
+    }
+    const rect = spFrame.getBoundingClientRect();
+    const vw = screenVideo ? screenVideo.videoWidth : 0;
+    const vh = screenVideo ? screenVideo.videoHeight : 0;
+    const pw = vw && rect.width ? Math.round(spSel.w / rect.width * vw) : 0;
+    const ph = vh && rect.height ? Math.round(spSel.h / rect.height * vh) : 0;
+    if (spSize) spSize.textContent = pw + ' × ' + ph;
+    if (spDims) spDims.textContent = pw && ph ? '选区 ' + pw + ' × ' + ph + ' px' : '';
+    if (spCaptureBtn) spCaptureBtn.disabled = pw < 8 || ph < 8;
+  }
+
+  function spFramePoint(e) {
+    const rect = spFrame.getBoundingClientRect();
+    return {
+      x: Math.min(rect.width, Math.max(0, e.clientX - rect.left)),
+      y: Math.min(rect.height, Math.max(0, e.clientY - rect.top)),
+    };
+  }
+
+  function spCheckBlackFrame() {
+    if (!screenShotOpen() || !screenVideo || !screenVideo.videoWidth) return;
+    try {
+      const c = document.createElement('canvas');
+      c.width = 32;
+      c.height = 18;
+      const g = c.getContext('2d', { willReadFrequently: true });
+      if (!g) return;
+      g.drawImage(screenVideo, 0, 0, c.width, c.height);
+      const d = g.getImageData(0, 0, c.width, c.height).data;
+      let sum = 0;
+      let max = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        const lum = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000;
+        sum += lum;
+        if (lum > max) max = lum;
+      }
+      const avg = sum / (d.length / 4);
+      // DRM 保护时整幅通常是纯黑；阈值压得很低，避免把深色课件误报成黑屏
+      if (max < 12 && avg < 4) {
+        if (spTip) {
+          spTip.textContent = '这个窗口可能受版权保护，截出来是黑的';
+          spTip.classList.add('warn');
+        }
+        if (spHint) spHint.textContent = '画面几乎是黑的（可能受 DRM 保护），仍可尝试截取';
+      }
+    } catch (_) {}
+  }
+
+  function closeScreenShot() {
+    if (!screenPanel) return;
+    screenOpenToken += 1;
+    screenPanel.classList.add('hidden');
+    document.body.classList.remove('screen-shot-on');
+    stopScreenStream();
+    screenShotBusy = false;
+    spClearSelection();
+    if (spTip) {
+      spTip.textContent = '拖拽框选，可重选；Esc 取消';
+      spTip.classList.remove('warn');
+    }
+    if (spHint) spHint.textContent = '在画面上拖拽框选需要嵌入的区域';
+    if (spWait) spWait.classList.add('hidden');
+    if (spFrame) {
+      spFrame.style.width = '';
+      spFrame.style.height = '';
+    }
+    if (btnScreenShot) btnScreenShot.classList.remove('on');
+  }
+
+  async function openScreenShot() {
+    if (!screenPanel || screenShotOpen()) return;
+    const md = navigator.mediaDevices;
+    if (!md || typeof md.getDisplayMedia !== 'function') {
+      showBanner('当前浏览器不支持屏幕截图，请用 Edge/Chrome', { kind: 'error', sticky: true });
+      return;
+    }
+    // 和拍板书互斥：先关相机，别让摄像头一直占着
+    if (camPanel && !camPanel.classList.contains('hidden')) {
+      camPanel.classList.add('hidden');
+      closeCamera();
+    }
+    const token = ++screenOpenToken;
+    screenShotBusy = false;
+    spClearSelection();
+    if (spTip) {
+      spTip.textContent = '拖拽框选，可重选；Esc 取消';
+      spTip.classList.remove('warn');
+    }
+    if (spHint) spHint.textContent = '在画面上拖拽框选需要嵌入的区域';
+    if (spWait) {
+      spWait.textContent = '正在等待你选择要截取的屏幕 / 窗口…';
+      spWait.classList.remove('hidden');
+    }
+    screenPanel.classList.remove('hidden');
+    document.body.classList.add('screen-shot-on');
+    if (btnScreenShot) btnScreenShot.classList.add('on');
+    if (spCaptureBtn) spCaptureBtn.disabled = true;
+
+    let stream = null;
+    try {
+      stream = await md.getDisplayMedia({ video: { frameRate: 30 }, audio: false });
+      if (token !== screenOpenToken || !screenShotOpen()) {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+        return;
+      }
+      screenStream = stream;
+      stream.getTracks().forEach((t) => {
+        t.addEventListener('ended', () => {
+          // 用户点浏览器的「停止共享」时也把面板收掉，不留常驻捕获
+          if (screenShotOpen()) closeScreenShot();
+        });
+      });
+      screenVideo.srcObject = stream;
+      screenVideo.dataset.live = '1';
+      await screenVideo.play().catch(() => {});
+      if (token !== screenOpenToken || !screenShotOpen()) return;
+      await new Promise((resolve) => {
+        if (screenVideo.videoWidth) { resolve(); return; }
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          screenVideo.removeEventListener('loadedmetadata', finish);
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 4000);
+        screenVideo.addEventListener('loadedmetadata', finish);
+      });
+      if (token !== screenOpenToken || !screenShotOpen()) return;
+      if (!screenVideo.videoWidth || !screenVideo.videoHeight) {
+        closeScreenShot();
+        showBanner('没有拿到屏幕画面，请重试', { kind: 'error', sticky: true });
+        return;
+      }
+      spFitFrame();
+      if (spWait) spWait.classList.add('hidden');
+      setTimeout(spCheckBlackFrame, 800);
+    } catch (err) {
+      if (token !== screenOpenToken) return;   // 面板已经关了，别抢提示
+      closeScreenShot();
+      const name = (err && err.name) || '';
+      let msg;
+      if (name === 'NotAllowedError') msg = '没有选择屏幕/窗口，已取消';
+      else if (name === 'NotSupportedError') msg = '当前浏览器不支持屏幕截图，请用 Edge/Chrome';
+      else if (name === 'NotFoundError') msg = '没有找到可截取的屏幕/窗口，已取消';
+      else msg = '打不开屏幕截图：' + ((err && err.message) || name || '未知错误');
+      // 取消类（用户自己关掉选择器）只算提示：3 秒自动消失；真正失败的常驻
+      const canceled = name === 'NotAllowedError' || name === 'NotFoundError';
+      showBanner(msg, canceled ? { kind: 'info' } : { kind: 'error', sticky: true });
+      if (name !== 'NotAllowedError' && name !== 'NotFoundError') reportClientError('screen', err, 'open');
+    }
+  }
+
+  async function captureScreenShot() {
+    if (!screenShotOpen() || screenShotBusy || !screenVideo || !spSel) return;
+    const vw = screenVideo.videoWidth;
+    const vh = screenVideo.videoHeight;
+    if (!vw || !vh) { showBanner('画面还没准备好，等一秒再截', { kind: 'info' }); return; }
+    const rect = spFrame.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const sx = Math.min(vw - 1, Math.max(0, Math.round(spSel.x / rect.width * vw)));
+    const sy = Math.min(vh - 1, Math.max(0, Math.round(spSel.y / rect.height * vh)));
+    const sw = Math.max(1, Math.min(vw - sx, Math.round(spSel.w / rect.width * vw)));
+    const sh = Math.max(1, Math.min(vh - sy, Math.round(spSel.h / rect.height * vh)));
+    if (sw < 8 || sh < 8) return;
+
+    screenShotBusy = true;
+    if (spCaptureBtn) {
+      spCaptureBtn.disabled = true;
+      spCaptureBtn.textContent = '截取中…';
+    }
+    if (spHint) spHint.textContent = '正在截取选中的区域…';
+
+    let blob = null;
+    try {
+      // 最长边压到 1600，和拍板书用同一档画质
+      const scale = Math.min(1, 1600 / Math.max(sw, sh));
+      const cw = Math.max(1, Math.round(sw * scale));
+      const ch = Math.max(1, Math.round(sh * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      canvas.getContext('2d').drawImage(screenVideo, sx, sy, sw, sh, 0, 0, cw, ch);
+      blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.82));
+      if (!blob) throw new Error('画面还没准备好');
+      lastScreenShotMeta = { w: cw, h: ch, bytes: blob.size, at: Date.now() };
+    } catch (err) {
+      closeScreenShot();
+      showBanner('截图失败：' + (err.message || err), { kind: 'error', sticky: true });
+      reportClientError('screen', err, 'capture');
+      return;
+    }
+
+    const sec = shotSeconds();
+    // 像素已经拿到，立刻停止屏幕捕获并收起遮罩，别让浏览器一直亮着共享提示
+    closeScreenShot();
+    try {
+      const url = '/api/shot?' + new URLSearchParams({
+        sec: String(sec), title: sessionTitle || defaultTitle(), ext: 'jpg',
+      }).toString();
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/jpeg' },
+        body: blob,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || 'HTTP ' + res.status);
+      const atSec = data.sec != null ? data.sec : sec;
+      shots.push({ sec: atSec, name: data.name, at: Date.now() });
+      updateCamCount();
+      persistSession();
+      renderShotRows();
+      showBanner('已截图，嵌入到 ' + fmtMMSS(atSec), { kind: 'success', autoHide: 3000 });
+      flashEmotion('13', null, 1200);
+    } catch (err) {
+      reportClientError('screen', err, 'shot');
+      showBanner('截图上传失败：' + (err.message || err), { kind: 'error', sticky: true });
+    }
+  }
+
+  if (btnScreenShot) {
+    btnScreenShot.addEventListener('click', () => {
+      if (screenShotOpen()) closeScreenShot();
+      else openScreenShot();
+    });
+  }
+  if (spCancelBtn) spCancelBtn.addEventListener('click', closeScreenShot);
+  if (spCloseBtn) spCloseBtn.addEventListener('click', closeScreenShot);
+  if (spCaptureBtn) spCaptureBtn.addEventListener('click', captureScreenShot);
+
+  // 点画面外的遮罩空白 = 取消
+  if (screenPanel) {
+    screenPanel.addEventListener('click', (e) => {
+      if (e.target === screenPanel || e.target === spStage) closeScreenShot();
+    });
+  }
+
+  // 拖拽框选（可重选；点一下不拖 = 清掉旧选区）
+  if (spFrame) {
+    spFrame.addEventListener('pointerdown', (e) => {
+      if (!screenShotOpen() || screenShotBusy || !screenVideo || !screenVideo.videoWidth) return;
+      if (e.button != null && e.button !== 0) return;
+      e.preventDefault();
+      const p = spFramePoint(e);
+      spDrag = { x0: p.x, y0: p.y, pointerId: e.pointerId };
+      spSel = { x: p.x, y: p.y, w: 0, h: 0 };
+      if (spSelect) spSelect.classList.add('hidden');
+      if (spCaptureBtn) spCaptureBtn.disabled = true;
+      try { spFrame.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+
+    spFrame.addEventListener('pointermove', (e) => {
+      if (!spDrag || e.pointerId !== spDrag.pointerId) return;
+      const p = spFramePoint(e);
+      spSel = {
+        x: Math.min(spDrag.x0, p.x),
+        y: Math.min(spDrag.y0, p.y),
+        w: Math.abs(p.x - spDrag.x0),
+        h: Math.abs(p.y - spDrag.y0),
+      };
+      spUpdateSelection();
+    });
+
+    const endDrag = (e) => {
+      if (!spDrag || (e && e.pointerId !== spDrag.pointerId)) return;
+      spDrag = null;
+      if (!spSel || spSel.w < 6 || spSel.h < 6) {
+        spClearSelection();
+        return;
+      }
+      spUpdateSelection();
+    };
+    spFrame.addEventListener('pointerup', endDrag);
+    spFrame.addEventListener('pointercancel', endDrag);
+
+    window.addEventListener('resize', () => {
+      if (!screenShotOpen()) return;
+      spFitFrame();
+      spClearSelection();
+    });
+  }
+
+  // Esc 取消；capture 阶段拦下，别顺带关掉别的弹层
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !screenShotOpen()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeScreenShot();
+  }, true);
+
+  // ---------------------------------------------------------------- 手机图片：粘贴 / 拖拽
+  // 课程页面一直能接图：Ctrl+V、拖文件都走同一条 shot 管线（压缩 → /api/shot），
+  // 成功后就地插进转写稿，并回填已经落盘的讲稿 / 笔记（不重跑模型）。
+  const PASTE_HINT_KEY = 'lt:pasteHintDismissed';
+  const pasteHintEl = $('pasteHint');
+  const IMG_FILE_LIMIT = 25 * 1024 * 1024;
+  const IMG_TOO_BIG_TEXT = '图片太大（超过 25MB）';
+  const IMG_HEIC_TEXT = '这张图浏览器读不了，换 JPG/PNG 或截图发过来';
+  const isHeicFile = (file) => {
+    const type = String((file && file.type) || '').toLowerCase();
+    const name = String((file && file.name) || '').toLowerCase();
+    return type === 'image/heic' || type === 'image/heif' || /\.(heic|heif)$/.test(name);
+  };
+  let pasteQueue = Promise.resolve();
+  let pastePending = 0;          // 还有几张图在传：结束时等它们落盘
+  // 失败补救：只记最后一张失败的图；横幅上给「重试」，服务恢复时自动再试一次
+  let lastFailedImage = null;    // { file, sec, title, source }
+  let pasteRetryBusy = false;
+  let pasteAutoRetried = false;  // 每次服务恢复最多自动重试一次，避免风暴
+
+  function initPasteHint() {
+    if (!pasteHintEl) return;
+    let dismissed = false;
+    try { dismissed = localStorage.getItem(PASTE_HINT_KEY) === '1'; } catch (_) {}
+    pasteHintEl.classList.toggle('hidden', dismissed);
+    const close = $('pasteHintClose');
+    if (close) {
+      close.addEventListener('click', () => {
+        pasteHintEl.classList.add('hidden');
+        try { localStorage.setItem(PASTE_HINT_KEY, '1'); } catch (_) {}
+      });
+    }
+  }
+
+  function imageFilesFrom(list) {
+    // iPhone 传来的 HEIC 有时 MIME 是空的，靠扩展名也认，交给 imageFileToJpeg 报人话
+    return Array.from(list || []).filter((f) => f && (
+      /^image\//i.test(f.type || '') || isHeicFile(f)
+    ));
+  }
+
+  function hasDraggedFiles(dt) {
+    if (!dt) return false;
+    try {
+      return Array.from(dt.types || []).includes('Files')
+        || Array.from(dt.items || []).some((it) => it && it.kind === 'file');
+    } catch (_) { return false; }
+  }
+
+  function loadImageElement(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.__objectUrl = url;
+      img.onload = () => resolve(img);
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('这张图片读不出来'));
+      };
+      img.src = url;
+    });
+  }
+
+  async function imageFileToJpeg(file) {
+    if (isHeicFile(file)) throw new Error(IMG_HEIC_TEXT);
+    if (!file || !/^image\//i.test(file.type || '')) throw new Error('不是图片');
+    if (file.size > IMG_FILE_LIMIT) throw new Error(IMG_TOO_BIG_TEXT);
+    let source = null;
+    let release = () => {};
+    if (window.createImageBitmap) {
+      try {
+        source = await createImageBitmap(file);
+        release = () => { try { source.close(); } catch (_) {} };
+      } catch (_) { source = null; }
+    }
+    if (!source) {
+      source = await loadImageElement(file);
+      release = () => { try { URL.revokeObjectURL(source.__objectUrl); } catch (_) {} };
+    }
+    try {
+      const w = source.width || source.naturalWidth || 0;
+      const h = source.height || source.naturalHeight || 0;
+      if (!w || !h) throw new Error('这张图片读不出来');
+      const scale = Math.min(1, 1600 / Math.max(w, h));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';                 // 透明 PNG 转 JPEG 别变黑底
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.82));
+      if (!blob) throw new Error('图片转换失败');
+      return blob;
+    } finally {
+      release();
+    }
+  }
+
+  async function uploadShotBlob(blob, sec, title) {
+    const url = '/api/shot?' + new URLSearchParams({
+      sec: String(Math.max(0, Math.round(Number(sec) || 0))),
+      title: title || defaultTitle(),
+      ext: 'jpg',
+    }).toString();
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg' },
+      body: blob,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) throw new Error(data.error || ('HTTP ' + res.status));
+    if (!data.name) throw new Error('服务没有返回文件名');
+    return data;
+  }
+
+  function insertShotRow(sec, name) {
+    if (!elTranscript || !name) return;
+    const secNum = Number(sec) || 0;
+    const row = document.createElement('div');
+    row.className = 'shot-row';
+    row.dataset.time = fmtMMSS(secNum);
+    const src = '/api/shot?name=' + encodeURIComponent(name);
+    row.innerHTML = '<div class="t">' + row.dataset.time + '</div>'
+      + '<div class="shot-body"><img class="shot-thumb" loading="lazy" alt="课堂图片"'
+      + ' title="点开看大图" src="' + src.replace(/"/g, '%22') + '"></div>';
+    const thumb = row.querySelector('img');
+    if (thumb) {
+      thumb.addEventListener('click', () => {
+        try { window.open(src, '_blank', 'noopener'); } catch (_) {}
+      });
+    }
+    const blocks = Array.from(elTranscript.children)
+      .filter((el) => el.classList && (el.classList.contains('seg') || el.classList.contains('shot-row')));
+    let after = null;
+    blocks.forEach((el) => {
+      const t = timeToSec(el.dataset.time || '');
+      if (t !== null && t <= secNum) after = el;
+    });
+    if (after && after.parentNode === elTranscript) elTranscript.insertBefore(row, after.nextSibling);
+    else if (blocks.length) elTranscript.insertBefore(row, elTranscript.firstChild || null);
+    else elTranscript.appendChild(row);      // 还没开始录音：放在提示文字下面
+  }
+
+  function renderShotRows() {
+    if (!elTranscript) return;
+    elTranscript.querySelectorAll('.shot-row').forEach((el) => el.remove());
+    shots.filter((x) => x && x.name)
+      .slice()
+      .sort((a, b) => (Number(a.sec) || 0) - (Number(b.sec) || 0))
+      .forEach((x) => insertShotRow(x.sec, x.name));
+  }
+
+  async function backfillShotToDocs(name, sec) {
+    const paths = currentDocPaths();
+    if (!name || !paths.length) return;
+    try {
+      const res = await fetch('/api/shot/backfill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths, name, sec: Number(sec) || 0 }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      if (Array.isArray(data.updated) && data.updated.length) {
+        elFoot.textContent = `图片已同步到 ${data.updated.length} 份已有讲稿/笔记。`;
+      }
+    } catch (err) {
+      reportClientError('paste-backfill', err, '');
+    }
+  }
+
+  // 失败文案：普通错误也补一句体积提示；HEIC 单独给人话
+  function pasteFailText(err, source, fromAutoRetry) {
+    const verb = source === 'paste' ? '粘贴' : '上传';
+    const raw = String((err && err.message) || err || '未知原因').trim();
+    let reason = raw;
+    if (/25MB|太大|too large/i.test(raw)) reason = IMG_TOO_BIG_TEXT;
+    const lead = fromAutoRetry ? '自动重试仍失败' : `${verb}失败`;
+    const how = fromAutoRetry ? '可手动点「重试」' : '可点「重试」';
+    let text = `${lead}：${reason}。${how}，或重新 Ctrl+V 粘贴`;
+    if (reason !== IMG_HEIC_TEXT) {
+      text += '。图片大于 25MB 先压缩/截图';
+    }
+    return text + '。';
+  }
+
+  function notePasteFailure(file, sec, title, source, err, fromAutoRetry) {
+    lastFailedImage = { file, sec, title, source };
+    pasteAutoRetried = false;      // 换了新的失败，下一次服务恢复还能再自动试一次
+    showBanner(pasteFailText(err, source, fromAutoRetry), {
+      kind: 'error', sticky: true,
+      action: { label: '重试', onClick: () => { retryFailedImage('manual'); } },
+    });
+  }
+
+  function retryFailedImage(trigger = 'manual') {
+    if (pasteRetryBusy || !lastFailedImage) return Promise.resolve(false);
+    const item = lastFailedImage;
+    pasteRetryBusy = true;
+    const btn = $('bannerAction');
+    if (btn && !btn.classList.contains('hidden')) btn.disabled = true;   // 防连点
+    pastePending += 1;
+    const job = pasteQueue
+      .then(() => {
+        // 排队期间别的情况已经成功/换成新的失败图：这张就别再补传了
+        if (lastFailedImage !== item) return false;
+        return processImageFile(item.file, item.sec, item.title, item.source,
+          { retry: trigger });
+      })
+      .catch((err) => {
+        reportClientError('paste', err, 'retry-' + trigger);
+        notePasteFailure(item.file, item.sec, item.title, item.source, err, trigger === 'auto');
+        return false;
+      })
+      .finally(() => {
+        pasteRetryBusy = false;
+        pastePending = Math.max(0, pastePending - 1);
+      });
+    pasteQueue = job;
+    return job;
+  }
+
+  // 服务恢复（onServerUp）时调用：有失败图就自动补试一次，失败后仍可手动点「重试」
+  function autoRetryFailedImageOnServerUp() {
+    if (!lastFailedImage || pasteRetryBusy || pasteAutoRetried) return;
+    pasteAutoRetried = true;
+    retryFailedImage('auto');
+  }
+
+  async function processImageFile(file, sec, title, source, opts = {}) {
+    const retry = opts && opts.retry ? opts.retry : '';
+    const quiet = !!(opts && opts.quiet);   // 面板批量上传：成功提示由面板汇总，避免一串横幅
+    let blob;
+    try {
+      blob = await imageFileToJpeg(file);
+    } catch (err) {
+      notePasteFailure(file, sec, title, source, err, retry === 'auto');
+      return false;
+    }
+    try {
+      const data = await uploadShotBlob(blob, sec, title);
+      const atSec = data.sec != null ? Number(data.sec) : sec;
+      shots.push({ sec: atSec, name: data.name, at: Date.now() });
+      updateCamCount();
+      persistSession();
+      renderShotRows();
+      lastFailedImage = null;       // 成功：清掉失败态，横幅重建时按钮自然消失
+      pasteAutoRetried = false;
+      const isUpload = source !== 'paste';
+      const verb = isUpload ? '上传' : '粘贴';
+      const okText = retry === 'auto'
+        ? `服务已恢复，图片已自动重试成功，插入到 ${fmtMMSS(atSec)}`
+        : retry === 'manual'
+          ? `${verb}重试成功，插入到 ${fmtMMSS(atSec)}`
+          : `${isUpload ? '已上传' : '已粘贴'}，插入到 ${fmtMMSS(atSec)}`;
+      if (!quiet) showBanner(okText, { kind: 'success', autoHide: 3000 });
+      flashEmotion('13', null, 1200);
+      await backfillShotToDocs(data.name, atSec);   // 串行回填，避免多张图同时改同一个 md
+      return true;
+    } catch (err) {
+      reportClientError('paste', err, retry ? 'retry-' + retry : 'shot');
+      notePasteFailure(file, sec, title, source, err, retry === 'auto');
+      return false;
+    }
+  }
+
+  function handleImageFiles(files, source) {
+    const imgs = imageFilesFrom(files);
+    if (!imgs.length) return false;
+    const sec = shotSeconds();
+    const title = sessionTitle || defaultTitle();
+    imgs.forEach((file) => {
+      pastePending += 1;
+      pasteQueue = pasteQueue
+        .then(() => processImageFile(file, sec, title, source))
+        .catch((err) => { reportClientError('paste', err, 'queue'); })
+        .finally(() => { pastePending = Math.max(0, pastePending - 1); });
+    });
+    return true;
+  }
+
+  // Ctrl+V：输入框里照常粘贴文字，其它地方接图片
+  document.addEventListener('paste', (e) => {
+    const target = e.target;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files = [];
+    Array.from(dt.files || []).forEach((f) => files.push(f));
+    if (!files.length) {
+      Array.from(dt.items || []).forEach((it) => {
+        if (it && it.kind === 'file' && /^image\//i.test(it.type || '')) {
+          const f = it.getAsFile();
+          if (f) files.push(f);
+        }
+      });
+    }
+    if (!imageFilesFrom(files).length) return;
+    e.preventDefault();
+    handleImageFiles(files, 'paste');
+  });
+
+  // 拖进来：图片逐张处理；非图片不拦、也不发请求
+  let dragDepth = 0;
+  function dragHold(on) {
+    if (on) document.body.classList.add('dragging-image');
+    else document.body.classList.remove('dragging-image');
+  }
+  document.addEventListener('dragenter', (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    dragDepth += 1;
+    dragHold(true);
+  });
+  document.addEventListener('dragover', (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    try { e.dataTransfer.dropEffect = 'copy'; } catch (_) {}
+    dragHold(true);
+  });
+  document.addEventListener('dragleave', (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) dragHold(false);
+  });
+  document.addEventListener('drop', (e) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    dragHold(false);
+    const files = Array.from(e.dataTransfer.files || []);
+    if (!imageFilesFrom(files).length) return;   // 拖的不是图片：忽略
+    handleImageFiles(files, 'drop');
+  });
+
+  initPasteHint();
+
+  // ---------------------------------------------------------------- 手机图片面板（左侧 tab）
+  // 三个入口（拖拽 / 选择图片 / Ctrl+V）都走 processImageFile：压缩 → /api/shot → 插入行。
+  // 面板里的上传单独排队（串行），和粘贴队列互不干扰；面板开着也能继续 Ctrl+V。
+  const btnPhoneImage = $('btnPhoneImage');
+  const phonePanel = $('phonePanel');
+  const phoneDrop = $('phoneDrop');
+  const phoneInput = $('phoneInput');
+  const phoneProgress = $('phoneProgress');
+  const phoneProgressFill = $('phoneProgressFill');
+  const phoneProgressText = $('phoneProgressText');
+  const phoneQueue = [];
+  let phoneRunning = false;
+  let phoneTotal = 0;
+  let phoneDone = 0;
+  let phoneOk = 0;
+  let phoneLastSec = 0;
+  let phoneProgressTimer = null;
+
+  function phonePanelOpen() {
+    return !!phonePanel && !phonePanel.classList.contains('hidden');
+  }
+
+  // 面板可拖动：拖标题栏，位置记在本地（和拍书面板同一套手感）
+  const PHONE_POS_KEY = 'lt:phonePanelPos';
+  let phoneDragReady = false;
+
+  function clampPhonePos(left, top) {
+    const pad = 8;
+    const w = phonePanel ? phonePanel.offsetWidth : 360;
+    const h = phonePanel ? phonePanel.offsetHeight : 480;
+    const maxLeft = Math.max(pad, window.innerWidth - w - pad);
+    const maxTop = Math.max(pad, window.innerHeight - h - pad);
+    return {
+      left: Math.min(Math.max(pad, left), maxLeft),
+      top: Math.min(Math.max(pad, top), maxTop),
+    };
+  }
+
+  function applyPhonePos(left, top, remember) {
+    if (!phonePanel) return;
+    const pos = clampPhonePos(left, top);
+    phonePanel.style.left = pos.left + 'px';
+    phonePanel.style.top = pos.top + 'px';
+    phonePanel.style.right = 'auto';
+    phonePanel.style.bottom = 'auto';
+    if (remember) {
+      try { localStorage.setItem(PHONE_POS_KEY, JSON.stringify(pos)); } catch (_) {}
+    }
+  }
+
+  function restorePhonePos() {
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(PHONE_POS_KEY) || 'null'); } catch (_) {}
+    if (saved && typeof saved.left === 'number' && typeof saved.top === 'number') {
+      applyPhonePos(saved.left, saved.top, false);
+    }
+  }
+
+  function initPhoneDrag() {
+    if (!phonePanel || phoneDragReady) return;
+    phoneDragReady = true;
+    const handle = phonePanel.querySelector('.pp-head');
+    if (!handle) return;
+    let dragging = false;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      const rect = phonePanel.getBoundingClientRect();
+      dragging = true;
+      offsetX = e.clientX - rect.left;
+      offsetY = e.clientY - rect.top;
+      applyPhonePos(rect.left, rect.top, false);
+      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+      e.preventDefault();
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      applyPhonePos(e.clientX - offsetX, e.clientY - offsetY, false);
+    });
+
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      const rect = phonePanel.getBoundingClientRect();
+      applyPhonePos(rect.left, rect.top, true);
+    };
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+
+    window.addEventListener('resize', () => {
+      if (!phonePanel || phonePanel.classList.contains('hidden') || !phonePanel.style.left) return;
+      const rect = phonePanel.getBoundingClientRect();
+      applyPhonePos(rect.left, rect.top, false);
+    });
+  }
+
+  // 缩略图网格：本会话的 shots（含拍板书 / 截图 / 手机图片），每张带 mm:ss 角标
+  function renderPhoneThumbs() {
+    const list = $('phoneThumbs');
+    const count = $('phoneCount');
+    if (count) count.textContent = `${shots.length} 张`;
+    if (!list) return;
+    list.innerHTML = '';
+    const sorted = shots.filter((x) => x && x.name)
+      .slice()
+      .sort((a, b) => (Number(a.sec) || 0) - (Number(b.sec) || 0));
+    list.classList.toggle('is-empty', !sorted.length);
+    if (!sorted.length) {
+      const empty = document.createElement('p');
+      empty.className = 'pp-empty';
+      empty.textContent = '还没有图片，传一张试试';
+      list.appendChild(empty);
+      return;
+    }
+    sorted.forEach((shot) => {
+      const item = document.createElement('div');
+      item.className = 'pp-thumb';
+      item.dataset.name = shot.name;
+      item.dataset.sec = String(shot.sec);
+      const img = document.createElement('img');
+      img.className = 'pp-thumb-img';
+      img.loading = 'lazy';
+      img.alt = `图片 ${fmtMMSS(Number(shot.sec) || 0)}`;
+      img.title = '点开看大图';
+      img.src = '/api/shot?name=' + encodeURIComponent(shot.name);
+      img.addEventListener('click', () => {
+        try { window.open(img.src, '_blank', 'noopener'); } catch (_) {}
+      });
+      const time = document.createElement('span');
+      time.className = 'pp-thumb-time';
+      time.textContent = fmtMMSS(Number(shot.sec) || 0);
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'pp-thumb-del';
+      del.title = '从本节课移除（原图保留在知识库）';
+      del.setAttribute('aria-label', '从本节课移除这张图片');
+      del.textContent = '×';
+      del.addEventListener('click', (e) => {
+        e.stopPropagation();
+        removeShotFromSession(shot.name, shot.sec);
+      });
+      item.appendChild(img);
+      item.appendChild(time);
+      item.appendChild(del);
+      list.appendChild(item);
+    });
+  }
+
+  // 只从本节课的记录里移除：不删知识库原图，也不调后端的回填 / 删除接口
+  function removeShotFromSession(name, sec) {
+    if (!name) return false;
+    let at = shots.findIndex((x) => x && x.name === name && Number(x.sec) === Number(sec));
+    if (at < 0) at = shots.findIndex((x) => x && x.name === name);
+    if (at < 0) return false;
+    shots.splice(at, 1);
+    persistSession();          // 下次保存转写稿自然不含这张
+    renderShotRows();          // 页面上的图片行同步减一
+    updateCamCount();          // 计数 + 缩略图列表一起刷新
+    showBanner('已移除 1 张（原图保留在知识库）', { kind: 'info', autoHide: 3000 });
+    return true;
+  }
+
+  // 上传进度：在拖拽区底部显示进度条 + 文案；ratio 省略时只显示文案
+  function setPhoneProgress(text, isErr, ratio) {
+    if (!phoneProgress) return;
+    if (phoneProgressTimer) { clearTimeout(phoneProgressTimer); phoneProgressTimer = null; }
+    if (phoneDrop) phoneDrop.classList.toggle('uploading', !!text);
+    if (!text) {
+      if (phoneProgressText) phoneProgressText.textContent = '';
+      if (phoneProgressFill) phoneProgressFill.style.width = '0%';
+      phoneProgress.classList.add('hidden');
+      phoneProgress.classList.remove('err');
+      return;
+    }
+    if (phoneProgressText) phoneProgressText.textContent = text;
+    phoneProgress.classList.toggle('err', !!isErr);
+    phoneProgress.classList.remove('hidden');
+    if (phoneProgressFill) {
+      const pct = typeof ratio === 'number' && isFinite(ratio)
+        ? Math.round(Math.max(0, Math.min(1, ratio)) * 100)
+        : 0;
+      phoneProgressFill.style.width = pct + '%';
+    }
+  }
+
+  function openPhonePanel() {
+    if (!phonePanel) return;
+    // 两个取画面的面板互斥：先把截图 / 拍板书收掉，避免叠在一起抢流
+    if (screenShotOpen()) closeScreenShot();
+    if (camPanel && !camPanel.classList.contains('hidden')) {
+      camPanel.classList.add('hidden');
+      closeCamera();
+    }
+    phonePanel.classList.remove('hidden');
+    initPhoneDrag();
+    restorePhonePos();        // 每次打开都回到上次的位置（视口变小会被夹回）
+    renderPhoneThumbs();
+    if (btnPhoneImage) btnPhoneImage.classList.add('on');
+    if (!phoneRunning && !phoneQueue.length) setPhoneProgress('');
+  }
+
+  function closePhonePanel() {
+    if (!phonePanel) return;
+    phonePanel.classList.add('hidden');
+    if (btnPhoneImage) btnPhoneImage.classList.remove('on');
+    if (phoneDrop) phoneDrop.classList.remove('over');
+  }
+
+  async function pumpPhoneQueue() {
+    if (phoneRunning) return;
+    phoneRunning = true;
+    try {
+      while (phoneQueue.length) {
+        const job = phoneQueue.shift();
+        phoneDone += 1;
+        phoneLastSec = job.sec;
+        setPhoneProgress(`正在处理 ${phoneDone}/${phoneTotal}…`, false,
+          phoneTotal ? (phoneDone - 1) / phoneTotal : 0);
+        let ok = false;
+        try {
+          ok = await processImageFile(job.file, job.sec, job.title, 'phone', { quiet: true });
+        } catch (err) {
+          reportClientError('phone', err, 'queue');
+        }
+        if (ok) phoneOk += 1;
+      }
+      const failed = phoneTotal - phoneOk;
+      const summary = failed
+        ? `已上传 ${phoneOk} 张，${failed} 张没成功`
+        : `已上传 ${phoneOk} 张，插入到 ${fmtMMSS(phoneLastSec)}`;
+      setPhoneProgress(summary, failed > 0, 1);
+      showBanner(`手机图片：${summary}`,
+        failed && !phoneOk ? { kind: 'warning', sticky: true } : { kind: failed ? 'warning' : 'success' });
+      // 面板内保留 3 秒结果，随后回到干净状态；下一批会重新覆盖
+      phoneProgressTimer = setTimeout(() => {
+        phoneProgressTimer = null;
+        if (!phoneRunning && !phoneQueue.length) setPhoneProgress('');
+      }, 3000);
+    } finally {
+      phoneRunning = false;
+      phoneTotal = 0;
+      phoneDone = 0;
+      phoneOk = 0;
+    }
+  }
+
+  function enqueuePhoneFiles(list) {
+    const imgs = imageFilesFrom(list);
+    if (!imgs.length) {
+      if (list && list.length) setPhoneProgress('只支持图片文件（JPG / PNG / HEIC）', true);
+      return 0;
+    }
+    if (!phoneRunning && !phoneQueue.length) {
+      phoneTotal = 0;
+      phoneDone = 0;
+      phoneOk = 0;
+    }
+    const sec = shotSeconds();
+    const title = sessionTitle || defaultTitle();
+    imgs.forEach((file) => {
+      phoneQueue.push({ file, sec, title });
+      phoneTotal += 1;
+    });
+    setPhoneProgress(`准备上传 ${phoneTotal} 张…`, false, 0);
+    pumpPhoneQueue();
+    return imgs.length;
+  }
+
+  if (btnPhoneImage) {
+    btnPhoneImage.addEventListener('click', () => {
+      if (phonePanelOpen()) closePhonePanel();
+      else openPhonePanel();
+    });
+  }
+  const phoneCloseBtn = $('phoneClose');
+  if (phoneCloseBtn) phoneCloseBtn.addEventListener('click', closePhonePanel);
+  if (phonePanel) {
+    // 面板内拦下拖拽，不让它冒到 document（全局拖拽是给主页面用的）
+    phonePanel.addEventListener('dragenter', (e) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    phonePanel.addEventListener('dragover', (e) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try { e.dataTransfer.dropEffect = 'copy'; } catch (_) {}
+    });
+    phonePanel.addEventListener('dragleave', (e) => { e.stopPropagation(); });
+    phonePanel.addEventListener('drop', (e) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (phoneDrop) phoneDrop.classList.remove('over');
+      enqueuePhoneFiles(Array.from(e.dataTransfer.files || []));
+    });
+  }
+  if (phoneDrop) {
+    phoneDrop.addEventListener('dragenter', (e) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      phoneDrop.classList.add('over');
+    });
+    phoneDrop.addEventListener('dragover', (e) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      phoneDrop.classList.add('over');
+    });
+    phoneDrop.addEventListener('dragleave', () => phoneDrop.classList.remove('over'));
+    phoneDrop.addEventListener('drop', (e) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      phoneDrop.classList.remove('over');
+      enqueuePhoneFiles(Array.from(e.dataTransfer.files || []));
+    });
+    // 虚线区本身就是选图按钮：点一下弹文件选择
+    phoneDrop.addEventListener('click', () => {
+      if (!phoneInput) return;
+      try { phoneInput.value = ''; } catch (_) {}
+      phoneInput.click();
+    });
+    phoneDrop.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      if (phoneInput) phoneInput.click();
+    });
+  }
+  if (phoneInput) {
+    phoneInput.addEventListener('change', () => {
+      const files = Array.from(phoneInput.files || []);
+      enqueuePhoneFiles(files);
+      try { phoneInput.value = ''; } catch (_) {}
+    });
+  }
+  // Esc 关面板；不影响其它弹层（它们各自判断自己是否可见）
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !phonePanelOpen()) return;
+    e.preventDefault();
+    closePhonePanel();
+  });
+
+  // ---------------------------------------------------------------- 往期笔记浮窗
+  // 听课页左侧「旧笔记」：只读浏览 sessions/知识库里的往期笔记、讲稿、转写稿。
+  // 列表和读取复用处理页的 /api/history、/api/doc；不提供编辑/保存/删除。
+  const btnPastNotes = $('btnPastNotes');
+  const pastNotesPanel = $('pastNotesPanel');
+  const pastNotesList = $('pastNotesList');
+  const pastNotesPreview = $('pastNotesPreview');
+  const pastNotesPreviewBody = $('pastNotesPreviewBody');
+  const pastNotesPreviewTitle = $('pastNotesPreviewTitle');
+  const pastNotesSearch = $('pastNotesSearch');
+  const pastNotesTabs = $('pastNotesTabs');
+  const PAST_NOTES_KINDS = ['笔记', '讲稿', '转写稿'];
+  let pastItems = [];
+  let pastKind = '笔记';
+  let pastQuery = '';
+  let pastListToken = 0;
+  let pastDocToken = 0;
+  let pastPreviewPath = '';
+
+  function pastPanelOpen() {
+    return !!pastNotesPanel && !pastNotesPanel.classList.contains('hidden');
+  }
+
+  // 文件名 → 课程名：兼容 sessions 的「时间戳-课程-类型」和知识库的「类型-课程-日期-时间」
+  function pastCourseName(item) {
+    let name = String((item && item.name) || '').replace(/\.md$/i, '');
+    name = name.replace(/^(?:课堂笔记|课堂原文|讲稿|转写稿)[-－]\s*/, '');
+    name = name.replace(/^\d{8}-\d{6}-/, '');
+    name = name.replace(/-(?:续录-)?(?:转写稿|课堂笔记|课堂原文|讲稿)$/, '');
+    name = name.replace(/-\d{4}-\d{2}-\d{2}(?:-\d{2,4})?$/, '');
+    name = name.replace(/-\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/, '');
+    name = name.replace(/\s+\d{8}$/, '');
+    name = name.trim();
+    return name || String((item && item.name) || '');
+  }
+
+  function pastDateText(mtime) {
+    const d = new Date((Number(mtime) || 0) * 1000);
+    if (isNaN(d.getTime())) return '';
+    const p2 = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  }
+
+  function pastRowHtml(it) {
+    return `<button class="past-row" type="button" data-path="${encodeURIComponent(it.path || '')}"`
+      + ` data-kind="${escHtml(it.kind || '')}" data-where="${escHtml(it.where || '')}">`
+      + `<span class="past-row-name">${escHtml(pastCourseName(it))}</span>`
+      + `<span class="past-row-date">${escHtml(pastDateText(it.mtime))}</span></button>`;
+  }
+
+  function markPastRowOn() {
+    if (!pastNotesList) return;
+    pastNotesList.querySelectorAll('.past-row').forEach((row) => {
+      const path = decodeURIComponent(row.dataset.path || '');
+      row.classList.toggle('on', !!pastPreviewPath && path === pastPreviewPath);
+    });
+  }
+
+  function renderPastList() {
+    if (!pastNotesList) return;
+    if (pastNotesTabs) {
+      pastNotesTabs.querySelectorAll('button[data-kind]').forEach((b) => {
+        const on = b.dataset.kind === pastKind;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    }
+    const q = pastQuery.trim().toLowerCase();
+    const kindItems = pastItems.filter((it) => it && it.kind === pastKind);
+    const rows = kindItems.filter((it) => !q || pastCourseName(it).toLowerCase().includes(q));
+    if ($('pastNotesCount')) $('pastNotesCount').textContent = rows.length ? `${rows.length} 条` : '';
+    if (!rows.length) {
+      pastNotesList.innerHTML = kindItems.length
+        ? '<p class="past-empty">没有匹配的课程</p>'
+        : `<p class="past-empty">还没有往期的${escHtml(pastKind)}</p>`;
+      return;
+    }
+    pastNotesList.innerHTML = rows.map(pastRowHtml).join('');
+    markPastRowOn();
+  }
+
+  function showPastListView() {
+    pastDocToken += 1;
+    if (pastNotesList) pastNotesList.classList.remove('hidden');
+    if (pastNotesPreview) pastNotesPreview.classList.add('hidden');
+    markPastRowOn();
+  }
+
+  async function loadPastItems() {
+    const token = ++pastListToken;
+    if (pastNotesList) pastNotesList.innerHTML = '<p class="past-empty">加载中…</p>';
+    if ($('pastNotesCount')) $('pastNotesCount').textContent = '';
+    try {
+      const res = await fetch('/api/history', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (token !== pastListToken) return;
+      pastItems = (Array.isArray(data.items) ? data.items : [])
+        .filter((it) => it && PAST_NOTES_KINDS.includes(it.kind))
+        .sort((a, b) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0));
+      renderPastList();
+    } catch (err) {
+      if (token !== pastListToken) return;
+      if (pastNotesList) {
+        pastNotesList.innerHTML = `<p class="past-empty">读不到往期文件：${escHtml(err.message || err)}</p>`;
+      }
+    }
+  }
+
+  async function openPastPreview(item) {
+    if (!item || !item.path) return;
+    const token = ++pastDocToken;
+    pastPreviewPath = item.path;
+    if (pastNotesList) pastNotesList.classList.add('hidden');
+    if (pastNotesPreview) pastNotesPreview.classList.remove('hidden');
+    if (pastNotesPreviewTitle) {
+      pastNotesPreviewTitle.textContent = pastCourseName(item) + ' · ' + pastDateText(item.mtime);
+    }
+    if (pastNotesPreviewBody) pastNotesPreviewBody.innerHTML = '<p class="past-empty">加载中…</p>';
+    try {
+      const text = await readProcessDoc(item.path);
+      if (token !== pastDocToken) return;
+      const body = String(text || '').replace(/^\s*#\s+[^\n]+\r?\n/, '');
+      if (pastNotesPreviewBody) {
+        pastNotesPreviewBody.innerHTML = body.trim()
+          ? mdToHtml(body, false)
+          : '<p class="past-empty">（这份文件是空的）</p>';
+        pastNotesPreviewBody.scrollTop = 0;
+      }
+    } catch (err) {
+      if (token !== pastDocToken) return;
+      if (pastNotesPreviewBody) {
+        pastNotesPreviewBody.innerHTML = `<p class="past-empty">打不开：${escHtml(err.message || err)}</p>`;
+      }
+    }
+  }
+
+  async function openPastPanel() {
+    if (!pastNotesPanel) return;
+    pastNotesPanel.classList.remove('hidden');
+    initPastNotesDrag();
+    restorePastNotesPos();
+    if (btnPastNotes) btnPastNotes.classList.add('on');
+    pastQuery = '';
+    if (pastNotesSearch) pastNotesSearch.value = '';
+    pastPreviewPath = '';
+    showPastListView();
+    await loadPastItems();
+  }
+
+  function closePastPanel() {
+    if (!pastNotesPanel) return;
+    pastNotesPanel.classList.add('hidden');
+    if (btnPastNotes) btnPastNotes.classList.remove('on');
+    pastDocToken += 1;
+  }
+
+  // 拖头部移动 + localStorage 记住位置（和手机图片/拍板书面板同一套手感）
+  const PAST_NOTES_POS_KEY = 'lt:pastNotesPanelPos';
+  let pastDragReady = false;
+
+  function clampPastNotesPos(left, top) {
+    const pad = 8;
+    const w = pastNotesPanel ? pastNotesPanel.offsetWidth : 380;
+    const h = pastNotesPanel ? pastNotesPanel.offsetHeight : 520;
+    const maxLeft = Math.max(pad, window.innerWidth - w - pad);
+    const maxTop = Math.max(pad, window.innerHeight - h - pad);
+    return {
+      left: Math.min(Math.max(pad, left), maxLeft),
+      top: Math.min(Math.max(pad, top), maxTop),
+    };
+  }
+
+  function applyPastNotesPos(left, top, remember) {
+    if (!pastNotesPanel) return;
+    const pos = clampPastNotesPos(left, top);
+    pastNotesPanel.style.left = pos.left + 'px';
+    pastNotesPanel.style.top = pos.top + 'px';
+    pastNotesPanel.style.right = 'auto';
+    pastNotesPanel.style.bottom = 'auto';
+    if (remember) {
+      try { localStorage.setItem(PAST_NOTES_POS_KEY, JSON.stringify(pos)); } catch (_) {}
+    }
+  }
+
+  function restorePastNotesPos() {
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(PAST_NOTES_POS_KEY) || 'null'); } catch (_) {}
+    if (saved && typeof saved.left === 'number' && typeof saved.top === 'number') {
+      applyPastNotesPos(saved.left, saved.top, false);
+    }
+  }
+
+  function initPastNotesDrag() {
+    if (!pastNotesPanel || pastDragReady) return;
+    pastDragReady = true;
+    const handle = pastNotesPanel.querySelector('.pp-head');
+    if (!handle) return;
+    let dragging = false;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      const rect = pastNotesPanel.getBoundingClientRect();
+      dragging = true;
+      offsetX = e.clientX - rect.left;
+      offsetY = e.clientY - rect.top;
+      applyPastNotesPos(rect.left, rect.top, false);
+      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+      e.preventDefault();
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      applyPastNotesPos(e.clientX - offsetX, e.clientY - offsetY, false);
+    });
+
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      const rect = pastNotesPanel.getBoundingClientRect();
+      applyPastNotesPos(rect.left, rect.top, true);
+    };
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+
+    window.addEventListener('resize', () => {
+      if (!pastNotesPanel || pastNotesPanel.classList.contains('hidden') || !pastNotesPanel.style.left) return;
+      const rect = pastNotesPanel.getBoundingClientRect();
+      applyPastNotesPos(rect.left, rect.top, false);
+    });
+  }
+
+  if (btnPastNotes) {
+    btnPastNotes.addEventListener('click', () => {
+      if (pastPanelOpen()) closePastPanel();
+      else openPastPanel();
+    });
+  }
+  if ($('pastNotesClose')) $('pastNotesClose').addEventListener('click', closePastPanel);
+  if ($('pastNotesBack')) {
+    $('pastNotesBack').addEventListener('click', () => {
+      showPastListView();
+      if (pastNotesList) pastNotesList.classList.remove('hidden');
+    });
+  }
+  if (pastNotesTabs) {
+    pastNotesTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-kind]');
+      if (!btn) return;
+      const kind = btn.dataset.kind;
+      if (!PAST_NOTES_KINDS.includes(kind) || kind === pastKind) return;
+      pastKind = kind;
+      showPastListView();
+      renderPastList();
+    });
+  }
+  if (pastNotesSearch) {
+    pastNotesSearch.addEventListener('input', () => {
+      pastQuery = pastNotesSearch.value || '';
+      showPastListView();
+      renderPastList();
+    });
+  }
+  if (pastNotesList) {
+    pastNotesList.addEventListener('click', (e) => {
+      const row = e.target.closest('.past-row');
+      if (!row) return;
+      const path = decodeURIComponent(row.dataset.path || '');
+      const item = pastItems.find((it) => it && it.path === path) || { path, name: '', mtime: 0 };
+      openPastPreview(item);
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !pastPanelOpen()) return;
+    e.preventDefault();
+    closePastPanel();
+  });
+
   // ---------------------------------------------------------------- 错误上报
-  // 浏览器里的异常直接写到服务端 logs/client.log，事后不用再靠截图
+  // 浏览器里的异常直接写到服务端 logs/client.log，事后不用再靠截图。
+  // 节流：同类事件 30 秒最多 1 条；所有事件合计每分钟最多 30 条。
   const ERR_SENT = new Map();
-  let clientLogCount = 0;
+  const CLIENT_LOG_WINDOW_MS = 60000;
+  const CLIENT_LOG_MAX_PER_MIN = 30;
+  const CLIENT_LOG_SAME_MS = 30000;
+  let clientLogTimes = [];
 
   function reportClientError(kind, err, ctx) {
     try {
-      if (clientLogCount > 40) return;                 // 防止死循环刷日志
+      const now = Date.now();
+      clientLogTimes = clientLogTimes.filter((t) => now - t < CLIENT_LOG_WINDOW_MS);
+      if (clientLogTimes.length >= CLIENT_LOG_MAX_PER_MIN) return;
       const msg = String((err && err.message) || err || '').slice(0, 300);
       if (!msg) return;
-      const key = kind + '|' + msg;
-      const now = Date.now();
-      if (now - (ERR_SENT.get(key) || 0) < 8000) return;   // 同样的错 8 秒内只报一次
+      const key = kind + '|' + msg.slice(0, 120);
+      if (now - (ERR_SENT.get(key) || 0) < CLIENT_LOG_SAME_MS) return;
       ERR_SENT.set(key, now);
-      clientLogCount += 1;
+      if (ERR_SENT.size > 80) {
+        for (const [k, t] of ERR_SENT) {
+          if (now - t > 300000) ERR_SENT.delete(k);
+        }
+      }
+      clientLogTimes.push(now);
       const body = JSON.stringify({
         kind,
         message: msg,
         stack: String((err && err.stack) || '').slice(0, 2000),
+        mode,
+        stored: stored.length,
+        inflight,
+        serverDown: !!serverDown,
+        recoverConcurrency,
+        pingMs: lastPingMs,
         view: typeof currentView === 'string' ? currentView : '-',
         running: !!running,
         segments: segments.length,
-        serverDown: !!serverDown,
         url: location.href,
         ua: navigator.userAgent.slice(0, 120),
         ctx: ctx || '',
@@ -5706,14 +9235,18 @@
   const serverAlertText = $('serverAlertText');
   const btnServerReload = $('btnServerReload');
 
-  const SERVER_PING_OK_MS = 3000;     // 服务正常：3 秒一次
-  const SERVER_PING_DOWN_MS = 1000;   // 一旦失败：1 秒一次，服务回来能立刻续上
-  let serverDown = false;
+  const SERVER_PING_OK_MS = 3000;      // 服务正常：3 秒一次
+  const SERVER_PING_DOWN_MS = 2500;    // 一次失败后先等 2.5 秒再试，别一秒一打
+  const SERVER_PING_TIMEOUT_MS = 8000; // 单次探活最多等 8 秒（原来 2.5 秒，是误判大户）
+  const SERVER_PING_TIMEOUT_DOWN_MS = 12000; // 已判定断开：放宽到 12 秒
+  const SERVER_DOWN_BACKOFF_MS = [2000, 5000, 10000]; // 断线后 2s → 5s → 10s 封顶
   let serverDownAt = 0;
   let serverDownLong = false;
   let serverPingTimer = null;
   let serverPingBusy = false;
   let healthDelay = SERVER_PING_OK_MS;
+  let downBackoffStep = 0;
+  let serverLostAbortTimer = null;
 
   // 进度条状态：不确定进度（0-100 未知）+ 已用时间，让人看得出还在动
   const gpState = { pct: null, text: '', indet: true, t0: 0, ticker: null };
@@ -5801,17 +9334,17 @@
     serviceStopped = !!on;
     document.body.classList.toggle('service-stopped', serviceStopped);
     ['btnMain', 'btnPause', 'btnNotes', 'btnCopy',
-      'btnDraftOrganize', 'btnDraftContinue', 'btnBackfill', 'btnRecover'].forEach((id) => {
+      'btnDraftOrganize', 'btnDraftContinue', 'btnBackfill', 'btnRecover', 'btnOrphans'].forEach((id) => {
       const el = $(id);
       if (el) el.disabled = serviceStopped;
     });
     if (serviceStopped) {
       showServerAlert(msg || '服务已停止，可以关闭窗口', 'failed');
-      showBanner(msg || '服务已停止，可以关闭窗口');
+      showBanner(msg || '服务已停止，可以关闭窗口', { kind: 'error', sticky: true });
       if (btnServerReload) btnServerReload.classList.add('hidden');   // 服务回来会自己恢复，不用手动刷新
     } else {
       hideServerAlert();
-      if (msg) showBanner(msg);
+      if (msg) showBanner(msg, { kind: 'success' });
       syncNotesButton();
     }
   }
@@ -5820,7 +9353,7 @@
   let lifecycleUnsupported = false;
 
   async function checkLifecycle() {
-    if (lifecycleUnsupported) return null;
+    if (lifecycleUnsupported || serverDown) return null;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 3000);
     try {
@@ -5853,26 +9386,9 @@
     checkLifecycle();
   }
 
-  // 关窗口即停：sendBeacon 通知服务端（服务端有 6 秒宽限，重新打开会取消）。
-  // 不做定时器轮询判断，浏览器后台会把定时器节流。
-  let closedBeaconSent = false;
-  function notifyClientClosed() {
-    if (closedBeaconSent) return;
-    closedBeaconSent = true;
-    try {
-      const body = new Blob([JSON.stringify({ at: Date.now() })], { type: 'text/plain' });
-      if (!(navigator.sendBeacon && navigator.sendBeacon('/api/client-closed', body))) {
-        fetch('/api/client-closed', {
-          method: 'POST', body: '1', keepalive: true,
-          headers: { 'Content-Type': 'text/plain' },
-        }).catch(() => {});
-      }
-    } catch (_) { /* 通知失败不能挡着关窗口 */ }
-  }
-  window.addEventListener('pagehide', notifyClientClosed);
-  window.addEventListener('beforeunload', notifyClientClosed);
+  // 关窗通知在 pagehide 里处理：录音中只发 record on=0，不录音且非 bfcache 才发 /api/client-closed。
+  // 这里只负责从 bfcache 回来/正常加载后重新查一次生命周期，刷新页面状态。
   window.addEventListener('pageshow', () => {
-    closedBeaconSent = false;      // 从 bfcache 回来：重新通知/重新查状态
     checkLifecycle();
   });
 
@@ -5904,19 +9420,24 @@
     } catch (err) {
       if (btn) btn.disabled = false;
       const why = err && err.name === 'AbortError' ? '服务没有响应' : String((err && err.message) || err);
-      showBanner(`停止服务失败：${why}。可以关掉窗口或结束进程再重开。`);
+      showBanner(`停止服务失败：${why}。可以关掉窗口或结束进程再重开。`, { kind: 'error', sticky: true });
       notice(`停止服务失败：${why}`, '', 12000);
     }
   }
 
   // 轻量探活：只看本地服务，不调用外部接口
-  async function pingServer(timeoutMs = 2500) {
+  async function pingServer(timeoutMs = SERVER_PING_TIMEOUT_MS) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const t0 = Date.now();
     try {
       const res = await fetch('/api/ping', { signal: ctrl.signal, cache: 'no-store' });
+      lastPingMs = Date.now() - t0;
+      if (!res.ok) reportClientError('ping', new Error(`HTTP ${res.status}`), `ping ${timeoutMs}ms`);
       return res.ok;
-    } catch (_) {
+    } catch (err) {
+      lastPingMs = Date.now() - t0;
+      reportClientError('ping', err, `ping ${timeoutMs}ms`);
       return false;
     } finally {
       clearTimeout(timer);
@@ -5950,29 +9471,45 @@
     serverOkSince = 0;
     serverDownAt = Date.now();
     serverDownLong = false;
-    healthDelay = SERVER_PING_DOWN_MS;
+    downBackoffStep = 0;
+    healthDelay = SERVER_DOWN_BACKOFF_MS[0];
     showServerAlert(serviceStopped ? '服务已停止，可以关闭窗口' : '暂时无法连接本地服务，正在自动重连…',
       serviceStopped ? 'failed' : '');
     if (serviceStopped && btnServerReload) btnServerReload.classList.add('hidden');
-    abortActiveUploads();
+    // 不立刻掐在飞的上传：服务可能只是卡一下，立刻 abort 会逼同一段重传。
+    // 等 15 秒还没恢复再清理；这期间已经传完的段会正常落页。
+    if (serverLostAbortTimer) clearTimeout(serverLostAbortTimer);
+    serverLostAbortTimer = setTimeout(() => {
+      serverLostAbortTimer = null;
+      if (serverDown) abortActiveUploads();
+    }, 15000);
     if (pendingFinish) {
       updateJob(pendingFinish.job, { detail: '服务断开，等恢复后继续收尾…' });
     }
+    reportClientError('server-down', new Error('本地服务已断开'), `streak=${pingFailStreak} pingMs=${lastPingMs}`);
   }
 
   function onServerUp() {
     const wasDown = serverDown;
     serverDown = false;
     serverDownLong = false;
+    downBackoffStep = 0;
     pingFailStreak = 0;
     healthDelay = SERVER_PING_OK_MS;
+    if (serverLostAbortTimer) {
+      clearTimeout(serverLostAbortTimer);
+      serverLostAbortTimer = null;
+    }
     serverOkSince = Date.now();
     failStreak = 0;               // 服务回来了，旧的失败计数清零，避免一次抖动就再次降级
     // 服务刚回来：deferred 的存盘从这一刻起算「连续正常 10 秒」再自动补
     autoRecoverFails = 0;
     autoRecoverNextAt = Date.now() + AUTO_RECOVER_GRACE_MS;
     if (serviceStopped) setServiceStopped(false, '服务已恢复，可以继续使用。');
+    retryDeferredUploads();
     if (!wasDown) { checkLifecycle(); return; }
+    reportClientError('server-up', new Error('本地服务已恢复'),
+      `downMs=${serverDownAt ? Date.now() - serverDownAt : 0}`);
     // 重置卡住的 inflight；旧请求的 finally 会因为 epoch 对不上而自动跳过
     uploadEpoch += 1;
     inflight = 0;
@@ -5982,19 +9519,20 @@
     if (waiting.length) {
       recoveryBusy = true;
       showServerAlert(`服务已恢复，正在补传 ${waiting.length} 段`, 'recovered');
-      showBanner(`服务已恢复，正在补传 ${waiting.length} 段…`);
+      showBanner(`服务已恢复，正在补传 ${waiting.length} 段…`, { kind: 'success' });
     } else if (mode === 'deferred' && stored.length) {
       showServerAlert('服务已恢复', 'recovered');
-      showBanner(`服务已恢复，10 秒后自动补识别 ${stored.length} 段…`);
+      showBanner(`服务已恢复，10 秒后自动补识别 ${stored.length} 段…`, { kind: 'info' });
     } else {
       showServerAlert('服务已恢复', 'recovered');
-      showBanner('服务已恢复，可以继续使用。');
+      showBanner('服务已恢复，可以继续使用。', { kind: 'success' });
     }
     updateModeChip();
     updateRecoverBtn();
     pump();
     setTimeout(() => { if (!serverDown && !serviceStopped) hideServerAlert(); }, waiting.length ? 6000 : 2600);
     afterUploadSettled();
+    autoRetryFailedImageOnServerUp();   // 服务回来：上次没传上去的图自动补试一次
     checkLifecycle();
   }
 
@@ -6008,25 +9546,31 @@
       }
       serverPingBusy = true;
       let ok = false;
-      try { ok = await pingServer(2500); } finally { serverPingBusy = false; }
+      const timeout = serverDown ? SERVER_PING_TIMEOUT_DOWN_MS : SERVER_PING_TIMEOUT_MS;
+      try { ok = await pingServer(timeout); } finally { serverPingBusy = false; }
       if (ok) {
         pingFailStreak = 0;
+        downBackoffStep = 0;
         if (!serverOkSince) serverOkSince = Date.now();
         if (serverDown) onServerUp();
         else healthDelay = SERVER_PING_OK_MS;
       } else {
         pingFailStreak += 1;
         serverOkSince = 0;
-        healthDelay = SERVER_PING_DOWN_MS;
         if (!serverDown) {
-          // 连续两次探活失败才报断开：单次抖动、页面刚醒过来不算
-          if (pingFailStreak >= 2) onServerLost();
-        } else if (!serverDownLong && Date.now() - serverDownAt > 45000) {
-          serverDownLong = true;
-          showServerAlert(serviceStopped
-            ? '服务已停止，可以关闭窗口'
-            : '本地服务仍未响应，正在重连；若窗口已退出，请重新启动程序', 'failed');
-          if (serviceStopped && btnServerReload) btnServerReload.classList.add('hidden');
+          healthDelay = SERVER_PING_DOWN_MS;
+          // 连续三次探活失败才报断开：单次抖动、页面刚醒过来不算
+          if (pingFailStreak >= 3) onServerLost();
+        } else {
+          downBackoffStep = Math.min(downBackoffStep + 1, SERVER_DOWN_BACKOFF_MS.length - 1);
+          healthDelay = SERVER_DOWN_BACKOFF_MS[downBackoffStep];
+          if (!serverDownLong && Date.now() - serverDownAt > 45000) {
+            serverDownLong = true;
+            showServerAlert(serviceStopped
+              ? '服务已停止，可以关闭窗口'
+              : '本地服务仍未响应，正在重连；若窗口已退出，请重新启动程序', 'failed');
+            if (serviceStopped && btnServerReload) btnServerReload.classList.add('hidden');
+          }
         }
       }
       serverPingTimer = setTimeout(tick, healthDelay);
@@ -6084,67 +9628,233 @@
   const KIND_CLASS = { '笔记': 'k笔记', '讲稿': 'k讲稿', '转写稿': 'k转写稿' };
 
   function docKindOf(path, name) {
-    const n = name || String(path || '').split(/[\\/]/).pop() || '';
-    if (/转写稿/.test(n)) return '转写稿';
+    const n = (name || String(path || '').split(/[\\/]/).pop() || '').replace(/\.md$/i, '');
+    if (/-转写稿(?:-\d+)?$/.test(n)) return '转写稿';
     if (/课堂笔记/.test(n)) return '笔记';
     if (/课堂原文|讲稿/.test(n)) return '讲稿';
+    if (/转写稿|^\d{8}-\d{6}-/.test(n)) return '转写稿';
     return '笔记';
   }
 
-  function renderRightNav(text, kind) {
+  const DOC_CLOCK = String.raw`\d{1,3}:[0-5]\d(?::[0-5]\d)?`;
+  const DOC_RANGE = String.raw`\s*[-–—~～至]\s*`;
+  const DOC_STAMP = new RegExp(String.raw`(?<!\[)\[(${DOC_CLOCK})(?:${DOC_RANGE}(${DOC_CLOCK}|[0-5]\d))?\](?:${DOC_RANGE}\[(${DOC_CLOCK})\])?(?!\])`, 'g');
+  const DOC_STAMP_START = new RegExp('^' + DOC_STAMP.source);
+  let docController;
+  let docHighlightTimer;
+
+  function createDocBody(text, kind) {
+    const body = document.createElement('div');
+    body.className = 'jp-doc-body';
+    body.innerHTML = mdToHtml(text.replace(/^\s*#\s+[^\n]+\r?\n/, ''), false);
+
+    if (kind === '转写稿') {
+      const timeline = [...body.children].find((el) =>
+        el.tagName === 'H3' && /^转写原文(?:\s|[（(]|$)/.test(el.textContent.trim()));
+      let inTimeline = !timeline;
+      for (const el of body.children) {
+        if (/^H[23]$/.test(el.tagName)) {
+          if (el === timeline) inTimeline = true;
+          else if (timeline || /^纯文本(?:\s|[（(]|$)/.test(el.textContent.trim())) inTimeline = false;
+        }
+        const stamp = inTimeline && el.tagName === 'P' && DOC_STAMP_START.exec(el.textContent);
+        if (!stamp) continue;
+        const start = timeToSec(stamp[1]);
+        const endCode = stamp[2] || stamp[3] || stamp[1];
+        const end = timeToSec(endCode.includes(':') ? endCode : stamp[1].replace(/\d{2}$/, endCode));
+        el.dataset.docStart = start;
+        el.dataset.docEnd = Math.max(start, end);
+      }
+    }
+
+    // 只处理渲染后的可见文字，保留批注、代码、链接和图片属性。
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.parentElement.closest('pre, code, a, button')) continue;
+      if (kind === '转写稿' && !node.parentElement.closest('[data-doc-start]')) continue;
+      nodes.push(node);
+    }
+    for (const node of nodes) {
+      const fragment = document.createDocumentFragment();
+      let at = 0;
+      for (const stamp of node.data.matchAll(DOC_STAMP)) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ts-jump';
+        button.dataset.t = stamp[1];
+        button.textContent = stamp[0].slice(1, -1);
+        if (stamp.index > at) fragment.append(node.data.slice(at, stamp.index));
+        fragment.append(button);
+        at = stamp.index + stamp[0].length;
+      }
+      if (!at) continue;
+      if (at < node.length) fragment.append(node.data.slice(at));
+      node.replaceWith(fragment);
+    }
+    return body;
+  }
+
+  function renderRightNav(body, kind) {
     const box = $('jpRight');
     if (!box) return;
-    if (kind !== '笔记') {
-      box.innerHTML = '<h4>时间锚点</h4><div class="nav-empty">转写稿按时间排序，点击可在上方跳转</div>';
-      const anchors = [];
-      text.split(/\r?\n/).forEach((line) => {
-        const m = /^\[(\d{1,3}:\d{2}(?::\d{2})?)\]/.exec(line.trim());
-        if (m) anchors.push(m[1]);
+    const heads = [...body.querySelectorAll('h3')];
+    const overview = heads.find((el) => el.textContent.trim() === '章节速览');
+    const timeButton = (el, label = '', row = '') =>
+      `<button type="button" data-t="${el.dataset.t}" ${row}><b>${escHtml(el.textContent)}</b>${escHtml(label)}</button>`;
+    let times = [];
+    if (kind === '转写稿') {
+      const rows = [...body.querySelectorAll('[data-doc-start]')].map((row, index) => ({
+        anchor: row.firstChild,
+        index,
+      })).filter(({ anchor }) => anchor?.classList?.contains('ts-jump'));
+      const count = Math.min(12, rows.length);
+      times = Array.from({ length: count }, (_, i) => {
+        const { anchor, index } = rows[count === 1 ? 0 : Math.round(i * (rows.length - 1) / (count - 1))];
+        return timeButton(anchor, '', `data-doc-row="${index}"`);
       });
-      if (anchors.length) {
-        // 每 20 个取一个，避免太长
-        const step = Math.max(1, Math.floor(anchors.length / 12));
-        const picked = anchors.filter((_, i) => i % step === 0).slice(0, 12);
-        box.innerHTML = '<h4>时间锚点</h4>'
-          + picked.map((t) => `<a data-t="${t}"><b>${t}</b></a>`).join('');
+    } else if (overview) {
+      for (let el = overview.nextElementSibling; el && !el.matches('h2, h3'); el = el.nextElementSibling) {
+        for (const item of el.querySelectorAll('li')) {
+          const anchor = item.firstChild;
+          if (anchor?.classList?.contains('ts-jump')) {
+            times.push(timeButton(anchor, item.textContent.slice(anchor.textContent.length).trim()));
+          }
+        }
       }
-      return;
+    } else if (kind === '讲稿') {
+      times = [...body.querySelectorAll('h3 .ts-jump, p > .ts-jump:first-child')]
+        .slice(0, 12).map((anchor) => timeButton(anchor));
     }
-    const m = /##\s*章节速览\s*\n([\s\S]*?)(?=\n##\s|$)/.exec(text);
-    const rows = [];
-    if (m) {
-      m[1].split(/\r?\n/).forEach((line) => {
-        const hit = /^[-*]\s*\[(\d{1,3}:\d{2}(?::\d{2})?)\]\s*(.+)$/.exec(line.trim());
-        if (hit) rows.push({ t: hit[1], title: hit[2] });
-      });
+
+    const headings = kind === '转写稿' ? [] : heads.map((head, i) => {
+      const title = head.textContent.trim();
+      return /^(章节速览|摘要)$/.test(title) ? '' :
+        `<button type="button" data-head="${i}">${escHtml(title)}</button>`;
+    }).filter(Boolean);
+    box.innerHTML = (times.length ? `<h4>${overview ? '章节速览' : '时间锚点'}</h4>` + times.join('') : '')
+      + (headings.length ? '<h4>小标题</h4>' + headings.join('') : '');
+    if (!times.length && !headings.length) {
+      box.innerHTML = '<div class="nav-empty">暂无可定位的时间或小标题</div>';
     }
-    if (rows.length) {
-      box.innerHTML = '<h4>章节速览</h4>'
-        + rows.map((r) => `<a data-t="${escHtml(r.t)}"><b>${escHtml(r.t)}</b>${escHtml(r.title)}</a>`).join('');
-      return;
-    }
-    // 没有章节速览就退化成「小标题导航」
-    const heads = [];
-    text.split(/\r?\n/).forEach((line) => {
-      const m2 = /^##\s+(.+)$/.exec(line.trim());
-      if (m2 && !/章节速览|摘要/.test(m2[1])) heads.push(m2[1].trim());
-    });
-    box.innerHTML = heads.length
-      ? '<h4>小标题</h4>' + heads.map((h, i) => `<a data-head="${i}">${escHtml(h)}</a>`).join('')
-      : '<h4>章节速览</h4><div class="nav-empty">这份笔记没有章节速览</div>';
   }
 
-  // 点右侧小标题，滚到正文对应位置
-  function scrollToHeading(idx) {
-    const heads = [...document.querySelectorAll('.jp-doc-body h3')];
-    const el = heads[Number(idx)];
-    if (!el) return;
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  function highlightDocTarget(el, block) {
+    const pane = $('jpMain');
+    pane.querySelector('.flash')?.classList.remove('flash');
+    clearTimeout(docHighlightTimer);
+    el.tabIndex = -1;
     el.classList.add('flash');
-    setTimeout(() => el.classList.remove('flash'), 1400);
+    el.focus({ preventScroll: true });
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const rect = el.getBoundingClientRect();
+    const headerBottom = pane.querySelector('.jp-doc-head').getBoundingClientRect().bottom;
+    const visibleHeight = pane.getBoundingClientRect().bottom - headerBottom;
+    const offset = block === 'center' ? Math.max(12, (visibleHeight - rect.height) / 2) : 12;
+    pane.scrollTo({ top: pane.scrollTop + rect.top - headerBottom - offset,
+      behavior: reducedMotion ? 'instant' : 'smooth' });
+    docHighlightTimer = setTimeout(() => el.classList.remove('flash'), 1800);
   }
 
-  function renderDocPane(path, text, kind) {
+  function docStatus(message) {
+    const status = $('jpMain')?.querySelector('.jp-doc-status');
+    if (status) status.textContent = message;
+  }
+
+  function findTranscriptRow(body, time) {
+    const target = timeToSec(time);
+    const rows = [...body.querySelectorAll('[data-doc-start]')];
+    const exact = rows.filter((row) => Number(row.dataset.docStart) === target);
+    const matches = exact.length ? exact : rows.filter((row) =>
+      target > Number(row.dataset.docStart) && target <= Number(row.dataset.docEnd));
+    if (matches.length === 1) return matches[0];
+    throw new Error(matches.length ? `转写稿有多个 ${time} 对应段落，请在转写稿里确认。` :
+      `转写稿里找不到 ${time} 对应的段落。`);
+  }
+
+  const NO_TRANSCRIPT_SOURCE = '找不到对应的转写稿，请先打开相应转写稿。';
+  const AMBIGUOUS_TRANSCRIPT_SOURCE = '有多个可能的转写稿，请先打开相应转写稿。';
+
+  async function resolveTranscriptSource(path, signal) {
+    const res = await fetch('/api/transcript-source?path=' + encodeURIComponent(path), { signal });
+    if (res.status === 409) throw new Error(AMBIGUOUS_TRANSCRIPT_SOURCE);
+    if (res.ok) {
+      const data = await res.json();
+      if (typeof data.path === 'string' && data.path && data.path !== path) return data.path;
+      throw new Error(NO_TRANSCRIPT_SOURCE);
+    }
+    if (res.status !== 404) throw new Error('暂时无法确认转写稿来源，请先打开相应转写稿。');
+    const missing = await res.json().catch(() => ({}));
+    if (missing?.error === '找不到指定的 Markdown 文件') throw new Error(NO_TRANSCRIPT_SOURCE);
+
+    // 老版本用会话和已完成任务按完整路径反查。
+    const candidates = new Set();
+    const records = Object.entries(loadDocPathMap()).filter(([key]) => key.startsWith('s:'))
+      .map(([, entry]) => entry).concat(jobs.filter((job) => job?.status === 'done'));
+    for (const entry of records) {
+      if (entry && (entry.notes === path || entry.article === path) && typeof entry.transcript === 'string'
+          && entry.transcript && entry.transcript !== path) {
+        candidates.add(entry.transcript);
+      }
+    }
+    if (candidates.size > 1) throw new Error(AMBIGUOUS_TRANSCRIPT_SOURCE);
+    const [source] = candidates;
+    if (!source) throw new Error(NO_TRANSCRIPT_SOURCE);
+    // /api/doc 会按文件名回退。旧路径须先出现在服务端当前文件列表中。
+    const history = await fetch('/api/history', { signal });
+    if (!history.ok) throw new Error(NO_TRANSCRIPT_SOURCE);
+    const { items } = await history.json();
+    if (!Array.isArray(items) || !items.some((item) => item.path === source && item.kind === '转写稿')) {
+      throw new Error(NO_TRANSCRIPT_SOURCE);
+    }
+    return source;
+  }
+
+  async function readProcessDoc(path, signal) {
+    const res = await fetch('/api/doc?path=' + encodeURIComponent(path), { signal });
+    const data = await res.json();
+    if (!res.ok || data.error || typeof data.text !== 'string') throw new Error(data.error || `HTTP ${res.status}`);
+    return data.text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
+  }
+
+  function startDocRequest() {
+    docController?.abort();
+    docController = new AbortController();
+    return docController.signal;
+  }
+
+  async function jumpToDocTime(button) {
+    const path = currentDocPath;
+    const body = $('jpMain')?.querySelector('.jp-doc-body');
+    if (!path || !body || currentView !== 'jobs') return;
+    const signal = startDocRequest();
+    const time = button.dataset.t;
+    docStatus('');
+    try {
+      if (docKindOf(path) === '转写稿') {
+        const row = (button === button.closest('[data-doc-start]')?.firstChild && button.parentElement)
+          || (button.dataset.docRow !== undefined && body.querySelectorAll('[data-doc-start]')[Number(button.dataset.docRow)])
+          || findTranscriptRow(body, time);
+        highlightDocTarget(row, 'center');
+        return;
+      }
+
+      docStatus('正在查找对应的转写稿…');
+      const source = await resolveTranscriptSource(path, signal);
+      if (signal.aborted) return;
+      if (docKindOf(source) !== '转写稿') throw new Error(NO_TRANSCRIPT_SOURCE);
+      const text = await readProcessDoc(source, signal).catch(() => { throw new Error(NO_TRANSCRIPT_SOURCE); });
+      if (signal.aborted) return;
+      const nextBody = createDocBody(text, '转写稿');
+      const target = findTranscriptRow(nextBody, time);
+      showProcessDoc(source, text, '转写稿', nextBody);
+      highlightDocTarget(target, 'center');
+    } catch (err) {
+      if (!signal.aborted) docStatus(err.message || NO_TRANSCRIPT_SOURCE);
+    }
+  }
+
+  function renderDocPane(path, text, kind, body) {
     const pane = $('jpMain');
     if (!pane) return;
     const name = String(path || '').split(/[\\/]/).pop() || '';
@@ -6153,7 +9863,6 @@
       .replace(/^课堂(笔记|原文)-/, '')
       .replace(/-\d{4}-\d{2}-\d{2}-\d{4}$/, '')
       .trim() || rawTitle;
-    const body = text.replace(/^\s*#\s+[^\n]+\r?\n/, '');
     const chars = text.replace(/\s/g, '').length;
     const isTranscript = kind === '转写稿';
 
@@ -6166,10 +9875,11 @@
       + '</div>'
       + '<div class="jp-doc-actions">'
       + (isTranscript ? '<button class="primary" id="jpRegen">重新整理成笔记</button>' : '')
-      + '<button data-dl="docx">Word</button><button data-dl="pdf">PDF</button><button data-dl="html">HTML</button>'
+      + '<button data-dl="docx">Word</button><button data-dl="html">HTML</button>'
       + '</div>'
-      + '</div>'
-      + `<div class="jp-doc-body">${mdToHtml(body)}</div>`;
+      + '<div class="jp-doc-status" role="status"></div>'
+      + '</div>';
+    pane.append(body);
 
     const regen = $('jpRegen');
     if (regen) regen.addEventListener('click', () => startRegen(path, regen));
@@ -6179,36 +9889,53 @@
     pane.scrollTop = 0;
   }
 
-  const jpRightEl = $('jpRight');
-  if (jpRightEl) {
-    jpRightEl.addEventListener('click', (e) => {
-      const head = e.target.closest('[data-head]');
-      if (head) { scrollToHeading(head.dataset.head); return; }
-      const ts = e.target.closest('[data-t]');
-      if (ts) jumpToTime(ts.dataset.t);
+  function syncSelectedFile() {
+    const active = encodeURIComponent(currentDocPath);
+    document.querySelectorAll('#histList .file-row').forEach((row) => {
+      row.classList.toggle('is-on', row.dataset.path === active);
+    });
+  }
+
+  function showProcessDoc(path, text, kind, body) {
+    currentDocPath = path;
+    docText = text;
+    regenSource = kind === '转写稿' ? 'doc' : '';
+    renderDocPane(path, text, kind, body);
+    renderRightNav(body, kind);
+    syncSelectedFile();
+  }
+
+  for (const pane of [$('jpMain'), $('jpRight')]) {
+    pane?.addEventListener('click', (e) => {
+      const head = e.target.closest('button[data-head]');
+      if (head) {
+        const heading = $('jpMain').querySelectorAll('.jp-doc-body h3')[Number(head.dataset.head)];
+        if (heading) {
+          startDocRequest();
+          docStatus('');
+          highlightDocTarget(heading, 'start');
+        }
+        return;
+      }
+      const stamp = e.target.closest('button[data-t]');
+      if (stamp) jumpToDocTime(stamp);
     });
   }
 
   async function selectFile(path) {
     const kind = docKindOf(path);
-    // 列表高亮
-    document.querySelectorAll('#histList .file-row').forEach((r) => {
-      r.classList.toggle('is-on', r.dataset.path === encodeURIComponent(path));
-    });
     const pane = $('jpMain');
-    if (pane) pane.innerHTML = '<div class="jp-empty"><p>加载中…</p></div>';
+    const signal = startDocRequest();
+    if (currentDocPath) docStatus('加载中…');
+    else if (pane) pane.innerHTML = '<div class="jp-empty"><p>加载中…</p></div>';
     try {
-      const res = await fetch('/api/doc?path=' + encodeURIComponent(path));
-      const data = await res.json();
-      if (data.error) throw new Error(data.error);
-      const text = String(data.text || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
-      currentDocPath = path;
-      docText = text;
-      regenSource = kind === '转写稿' ? 'doc' : '';
-      renderDocPane(path, text, kind);
-      renderRightNav(text, kind);
+      const text = await readProcessDoc(path, signal);
+      if (signal.aborted) return;
+      showProcessDoc(path, text, kind, createDocBody(text, kind));
     } catch (err) {
-      if (pane) pane.innerHTML = `<div class="jp-empty"><p>打不开：${err.message}</p></div>`;
+      if (signal.aborted) return;
+      if (currentDocPath) docStatus('打不开：' + err.message);
+      else if (pane) pane.innerHTML = `<div class="jp-empty"><p>打不开：${escHtml(err.message)}</p></div>`;
     }
   }
 
@@ -6311,6 +10038,8 @@
     setCfgSaveErr('');
     inboxHint('cfg', '');
     $('modal').classList.remove('hidden');
+    // 打开设置就刷一次流式模型状态：可能刚在别处下载完 / 手工放进了模型
+    if (asrMode === 'stream') refreshStreamModel();
   });
   $('btnCancel').addEventListener('click', () => $('modal').classList.add('hidden'));
   if ($('btnCfgClose')) $('btnCfgClose').addEventListener('click', () => $('modal').classList.add('hidden'));
@@ -6321,14 +10050,14 @@
   const shutdownBtn = $('btnShutdown');
   if (shutdownBtn) shutdownBtn.addEventListener('click', shutdownService);
   $('btnCopyNotes').addEventListener('click', copyNotes);
-  // 笔记弹窗：Word / PDF / HTML
-  ['btnDownloadNotes', 'btnDownloadPdf', 'btnDownloadHtml'].forEach((id) => {
+  // 笔记弹窗：Word / HTML
+  ['btnDownloadNotes', 'btnDownloadHtml'].forEach((id) => {
     const btn = $(id);
     if (!btn) return;
     btn.addEventListener('click', () => exportDoc(btn.dataset.fmt || 'docx'));
   });
 
-  // 历史记录：打开任意一份文档后，同样给三种格式
+  // 历史记录：打开任意一份文档后，同样给两种格式
   const regenBtn = $('btnRegenNotes');
   if (regenBtn) regenBtn.addEventListener('click', regenNotes);
   const dlGroup = $('dlGroup');
@@ -6341,7 +10070,7 @@
   btnRecover.addEventListener('click', async () => {
     if (recoverBusy) return;
     const ok = await recoverStored({ manual: true });
-    if (!ok) {
+    if (!ok && stored.length) {
       // 手动也没成：保持 deferred，按自动退避继续，并明确说原因
       autoRecoverFails = Math.max(1, autoRecoverFails);
       const wait = autoRecoverFails <= 1 ? 10000 : 30000;
@@ -6353,6 +10082,8 @@
       autoRecoverNextAt = Date.now() + 1000;
     }
   });
+
+  if (btnOrphans) btnOrphans.addEventListener('click', findOrphans);
 
   const ballDock = $('ballDock');
   if (ballDock) {
@@ -6464,10 +10195,10 @@
     document.addEventListener(ev, () => { if (!running) resetIdleSleep(); }, { passive: true });
   });
   resetIdleSleep();
-  spinIdleBall();
   loadStats();
   initBubbleSound();
   startServerWatch();
+  startSpeakerWatch();
   startAutoRecoverWatch();
   startLifecycleWatch();
   loadJobs();
@@ -6544,7 +10275,12 @@
   });
 
   window.addEventListener('beforeunload', (e) => {
-    if (running) { e.preventDefault(); e.returnValue = ''; }
+    if (!running) return;
+    // 只提示；不靠“用户是否确认”决定发不发停止请求（弹窗可能被浏览器抑制）。
+    const msg = '正在录音，关闭会停止本次录音（服务会继续运行，可重新打开接着录）';
+    e.preventDefault();
+    e.returnValue = msg;
+    return msg;
   });
 
   const heroDate = $('heroDate');
@@ -6629,7 +10365,7 @@
   }
 
   if (location.search.includes('morph=rec')) {
-    // 录制用：可反复触发分裂
+    // 录制用：可反复切换按钮状态
     window.__demo = {
       stats() {
         segments.push({ seq: 1, time: '00:12', text: '这是演示用的识别内容，用来把实时指标填起来。', tr: '', translated: false });
@@ -6639,19 +10375,12 @@
       backToIdle() { setStatsView('idle'); },
       idle() { setMainState('idle'); const p = btnPause; if (p) p.classList.add('is-collapsed'); },
       split() {
-        const act = document.querySelector('.actions');
-        if (!act) return;
-        act.classList.add('is-dividing');
         setMainState('recording');
         const p = btnPause; if (p) p.classList.remove('is-collapsed');
         const n = btnNotes; if (n) { n.classList.remove('is-ghost'); n.classList.add('is-ready'); }
-        spawnSplash(btnMain, 5);
-        setTimeout(() => act.classList.remove('is-dividing'), 640);
       },
     };
     setTimeout(() => {
-      const act = document.querySelector('.actions');
-      if (act) { act.classList.add('is-dividing'); setTimeout(() => act.classList.remove('is-dividing'), 3000); }
       setMainState('recording');
       if (btnPause) btnPause.classList.remove('is-collapsed');
       if (btnNotes) {
@@ -6809,10 +10538,8 @@
     document.querySelectorAll('.btn, .seg-info, .kpi-big b').forEach((el) => {
       if (visible(el) && el.scrollWidth > el.clientWidth + 2) clipped.push(el.id || el.className.split(' ')[0]);
     });
-    // 主按钮里的标签是刻意用 max-width:0 收起的，只看真正显示时的标签
     const bmLabel = document.querySelector('.btn-main .bm-label');
-    if (bmLabel && parseFloat(getComputedStyle(bmLabel).opacity) > 0.5
-        && bmLabel.scrollWidth > bmLabel.clientWidth + 2) clipped.push('btnMain-label');
+    if (bmLabel && bmLabel.scrollWidth > bmLabel.clientWidth + 2) clipped.push('btnMain-label');
     add('文字未被裁切', clipped.length === 0, clipped.join(',') || 'ok');
 
     const pre = document.createElement('pre');
@@ -6927,7 +10654,7 @@
         '', '## 待办', '- [ ] 读第三章', '', '## 术语', '- **嵌入性**：智能体与环境的耦合程度。',
       ].join('\n');
       lastArticle = '（示例原文）具身智能是不是？家里会不会出现所谓人形形态……';
-      // 演示态也给一个真实文件，这样三个导出按钮能真跑通
+      // 演示态也给一个真实文件，这样两个导出按钮能真跑通
       fetch('/api/history').then((r) => r.json()).then((d) => {
         const first = (d.items || [])[0];
         if (first) { lastNotesPath = first.path; lastArticlePath = first.path; }
@@ -7171,7 +10898,6 @@
       + 'background:rgba(0,0,0,.82);color:#9fe3b0;font:11px/1.6 ui-monospace,Consolas,monospace;'
       + 'border-radius:8px;max-width:520px;white-space:pre-wrap;pointer-events:none';
     document.body.appendChild(box);
-    pollWatchdogForDiag();
     setInterval(() => {
       const rows = document.querySelectorAll('#transcript .seg').length;
       const withText = segments.filter((x) => (x.text || '').trim()).length;
@@ -7186,7 +10912,6 @@
         'notesReady ' + notesReady + ' / toneFollow ' + toneFollow,
         'clock      ' + elClock.textContent + ' / recordedSec ' + recordedSec.toFixed(1),
         'lastErr    ' + (lastRecogErr || '-'),
-        '看门狗     ' + (window.__watchdogText || '查询中…'),
         '脚本错误   ' + (window.__lastError || '-'),
         '最近提示   ' + (lastNoticeText || '-'),
         '箭头       ' + (function(){ const a = document.getElementById('bubbleArrow'); if (!a) return '无元素'; const r = a.getBoundingClientRect(); return (a.classList.contains('hidden') ? 'hidden ' : 'shown ') + 'x=' + Math.round(r.left) + ' y=' + Math.round(r.top) + ' w=' + Math.round(r.width) + ' h=' + Math.round(r.height); })(),
@@ -7206,6 +10931,8 @@
 
   loadDrafts();
   const restored = restoreSession();
+  const deferredUploadsReady = restoreDeferredUploads();
+  window.addEventListener('online', retryDeferredUploads);
   updateStats();
   if (!ball) initBall();
   loadConfig();
@@ -7216,15 +10943,17 @@
     const d = draftFor(pageTitle, sessionId);
     const extraN = d ? draftCount(d) : 0;
     const extra = extraN > restored ? `（含草稿共 ${extraN} 段）` : '';
-    showBanner(`已接回上次的记录（${restored} 段）${extra}，可以接着录或直接生成笔记。`);
+    const doneTip = pageCurated ? '，这节已经整理过了' : '，可以接着录或直接生成笔记';
+    showBanner(`已接回上次的记录（${contentCountLabel(segments, annotations)}）${extra}${doneTip}。`, { kind: 'info' });
     syncNotesButton();
   } else {
     const ld = draftStore.drafts
       .filter((x) => draftCount(x) > 0 && !draftIsCurrent(x))
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
     // 这份已经在后台整理：底部有「后台整理中」，别再喊一次「没整理」
-    if (ld && !backgroundJobFor(ld.title)) {
-      showBanner(`上次还有 ${draftCount(ld)} 段没整理（《${ld.title}》），点上面的提示可以直接整理，或点「开始听课」接着录。`);
+    if (ld && !backgroundJobFor(ld)) {
+      showBanner(`上次还有 ${contentCountLabel(ld.segments, ld.annotations)}没整理（《${ld.title}》），点上面的提示可以直接整理，或点「开始听课」接着录。`,
+        { kind: 'warning', sticky: true });
     }
   }
 
@@ -7235,16 +10964,41 @@
       restoredSameSession, inflight, pending: livePendingCount(), failed: failedPendingCount(),
       pendingFinish: !!pendingFinish, recoveryBusy,
       sessionId, sessionBaseAt, seqNo, recordedSec,
+      asrMode, activeMode, hasWs: !!ydWs, wsOpen: !!ydOpen,
       pageTitle, pageCurated, segments: segments.length,
       mode, storedCount: stored.length, autoRecovering,
       autoRecoverFails, autoRecoverNextIn: autoRecoverNextAt ? Math.max(0, autoRecoverNextAt - Date.now()) : 0,
       serverOkFor: serverOkSince ? Date.now() - serverOkSince : -1,
       lastRecoverErr, recoverBusy,
+      recoverConcurrency, recoverInflight, recoverSuccessRounds,
+      wakeLock: {
+        wanted: wakeLockWanted,
+        held: !!(wakeLock && !wakeLock.released),
+        supported: !!(navigator.wakeLock && navigator.wakeLock.request),
+        visibility: document.visibilityState,
+        heartbeat: !!recordHeartbeatTimer,
+      },
       recoverLog: recoverLog.map((x) => ({ ...x })),
       draftBar: ($('draftBar') && !$('draftBar').classList.contains('hidden')) ? ($('draftBarText') || {}).textContent : '',
-      banner: ($('banner') && !$('banner').classList.contains('hidden')) ? $('banner').textContent : '',
+      banner: ($('banner') && !$('banner').classList.contains('hidden'))
+        ? (($('bannerText') || $('banner') || {}).textContent || '') : '',
+      bannerKind: ($('banner') && $('banner').dataset.kind) || '',
+      bannerClose: !!($('banner') && $('banner').querySelector('.banner-close')),
+      bannerAction: !!($('banner') && $('banner').querySelector('.banner-action')),
+      phonePanel: phonePanelOpen(),
+      phoneProgress: ($('phoneProgress') && !$('phoneProgress').classList.contains('hidden'))
+        ? ($('phoneProgress').textContent || '') : '',
       serverAlert: ($('serverAlert') && !$('serverAlert').classList.contains('hidden')) ? ($('serverAlertText') || {}).textContent : '',
       bgStatus: ($('bgJobStatus') && !$('bgJobStatus').classList.contains('hidden')) ? $('bgJobStatus').textContent : '',
+      shots: shots.length,
+      shotList: shots.map((x) => ({ sec: x.sec, name: x.name })),
+      pastePending,
+      docPaths: currentDocPaths(),
+      screenShot: {
+        open: screenShotOpen(),
+        tracks: screenStream ? screenStream.getTracks().map((t) => t.readyState) : [],
+        last: lastScreenShotMeta ? { ...lastScreenShotMeta } : null,
+      },
       draftTitles: draftStore.drafts.map((d) => ({ title: d.title, count: draftCount(d), sessionId: d.sessionId })),
     }),
     pending: () => fireQueue.map((it) => ({
@@ -7256,7 +11010,75 @@
       recordedSec: d.recordedSec, firstAt: d.segments[0] && d.segments[0].at,
       segments: d.segments.map((s) => ({ at: s.at, time: s.time, text: s.text })),
     })),
+    // 自测：模拟一条实时请求占住 inflight，用来验证补识别让路
+    holdRealtime: (ms = 1000) => {
+      inflight += 1;
+      return fetch('/api/transcribe?lang=zh&session=' + encodeURIComponent(sessionId) + '&seq=999999', {
+        method: 'POST', headers: { 'Content-Type': 'audio/wav' },
+        body: new Uint8Array([0]),
+      }).catch(() => {}).finally(() => {
+        inflight = Math.max(0, inflight - 1);
+        pump();
+      });
+    },
   };
+
+  const _recoverParam = Number(new URLSearchParams(location.search).get('recoverConcurrency') || 0);
+  if (_recoverParam >= 1 && _recoverParam <= 3) recoverConcurrency = _recoverParam;
+
+  // 设置 / 拍板书 / 截图 / 手机图片等遮挡层开关时，实时字幕立即跟着收敛；
+  // 关掉后如果还在录音、还在记录页，再由 shouldShowLiveSub() 恢复当前句。
+  (function initYdOverlayWatch() {
+    const ids = ['modal', 'setupModal', 'courseModal', 'resumeModal',
+      'historyModal', 'notesModal', 'cameraPanel', 'screenPanel', 'phonePanel'];
+    const mo = new MutationObserver(() => ydSyncVisibility());
+    ids.forEach((id) => {
+      const el = $(id);
+      if (el) mo.observe(el, { attributes: true, attributeFilter: ['class'] });
+    });
+  })();
+
+  // ------------------------------------------------------------ 实时字幕让位
+  // 实时字幕是浮在转写区底部的窄条（.yd-live: position:absolute; bottom:18px）。
+  // 它悬在滚动容器底边之上，滚到底时最后一行正文正好被压住，所以要给它让出空间：
+  // padding-bottom = 条高 + 18（窄条自身的 bottom 偏移）+ 12（间距），淡出后立即收回。
+  // 高度动态量（ResizeObserver）：字号变、英文长句折成两行都跟着重算，不写死像素。
+  const LIVE_SUB_GAP_PX = 12;       // 最后一行正文底边到窄条顶边至少留这么宽
+  const LIVE_SUB_OFFSET_PX = 18;    // style.css 里 .yd-live 的 bottom
+  function liveSubReservePx() {
+    const box = $('ydLive');
+    if (!box || box.classList.contains('hidden') || !box.classList.contains('is-show')) return 0;
+    const h = Math.ceil((box.querySelector('.yd-sub') || box).getBoundingClientRect().height);
+    return h > 0 ? h + LIVE_SUB_OFFSET_PX + LIVE_SUB_GAP_PX : 0;
+  }
+  let livePadApplied = 0;
+  function syncLiveSubPad() {
+    if (!elTranscript) return;
+    const reserve = liveSubReservePx();
+    if (reserve === livePadApplied) return;
+    livePadApplied = reserve;
+    if (!reserve) elTranscript.style.removeProperty('--lt-live-pad');
+    else elTranscript.style.setProperty('--lt-live-pad', reserve + 'px');
+    // 让位后重新贴底：padding 会撑高 scrollHeight，原来「到底」的位置会露到窄条下面
+    if (followTail) scrollToBottom();
+  }
+  (function initLiveSubPadWatch() {
+    if (!elTranscript) return;
+    const box = $('ydLive');
+    if (box) {
+      // is-show / hidden 的每一次变化（含 1.8 秒淡出定时器）都会走这条
+      new MutationObserver(() => syncLiveSubPad())
+        .observe(box, { attributes: true, attributeFilter: ['class'] });
+    }
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(() => syncLiveSubPad());
+      if (box) ro.observe(box);
+      const bar = box && box.querySelector('.yd-sub');
+      if (bar) ro.observe(bar);      // 一行 ↔ 两行：条高变了立刻重算
+    }
+    window.addEventListener('resize', syncLiveSubPad);
+    syncLiveSubPad();
+  })();
 
   // 自测用：浏览器带假麦克风时，?selftest=1 直接开录，用来回归验证界面
   if (location.search.includes('selftest=1')) {

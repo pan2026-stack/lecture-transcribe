@@ -154,26 +154,22 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.done('long')['stage'], 'done')
         self.assertGreater(self.calls, 2)
 
-    def test_watchdog_never_exits_without_supervisor(self):
-        server.WATCHDOG['fails'] = 0
-        server.LAST_ACTIVITY[0] = time.time() - 1000
-        with patch.object(server, '_probe_outbound', return_value=False), patch.dict(
-                'os.environ', {'DICT_SUPERVISED': '', 'DICT_PROBE_FAILS': '1'}):
-            for _ in range(4):
-                self.assertFalse(server._watchdog_tick())
-
-    def test_watchdog_protects_job_without_progress_id(self):
-        self.gate.clear()
-        payload = dict(self.payload, background=False, job='')
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            future = pool.submit(self.call, '/api/notes', payload)
-            self.assertTrue(self.entered.wait(2))
-            server.LAST_ACTIVITY[0] = time.time() - 1000
-            with patch.object(server, '_probe_outbound', return_value=False), patch.dict(
-                    'os.environ', {'DICT_SUPERVISED': '1', 'DICT_PROBE_FAILS': '1'}):
-                self.assertFalse(server._watchdog_tick())
-            self.gate.set()
-            self.assertEqual(future.result()[0], 200)
+    def test_two_hour_transcript_survives_multiple_chunks(self):
+        # >2 小时、>5.7 万字，会被切成多块；回归 1.26.13 里
+        # “chunk 是字符串却调用 x.get('spk')”导致的长稿失败。
+        times = ['00:00', '00:20:00', '00:40:00', '01:00:00',
+                 '01:20:00', '01:40:00', '02:00:00', '02:20:00']
+        segs = [{'time': t, 'text': '课堂理论与例子。' * 800, 'spk': (i % 2) + 1}
+                for i, t in enumerate(times)]
+        payload = dict(self.payload, job='two-hours', segments=segs)
+        self.assertEqual(self.call('/api/notes', payload)[0], 202)
+        state = self.done('two-hours')
+        self.assertEqual(state['stage'], 'done', state.get('error'))
+        self.assertGreaterEqual(self.calls, 4)          # 至少 3 块正文 + 1 次笔记
+        result = state['result']
+        self.assertTrue(Path(result['article_path']).is_file())
+        self.assertTrue(Path(result['notes_path']).is_file())
+        self.assertIn('完整讲稿', Path(result['article_path']).read_text(encoding='utf-8'))
 
     def test_progress_cleanup_preserves_active_lecture(self):
         server.NOTES_PROGRESS['long-running'] = {'stage': 'article', 'at': time.time() - 90000}

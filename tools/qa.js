@@ -1,5 +1,5 @@
 // 视觉检查：用本机 Edge 打开页面，跑页面里的 runQa()，输出报告 + 截图
-// 用法: node qa.js http://127.0.0.1:8787 [出图目录]
+// 用法: node qa.js http://127.0.0.1:8899 [出图目录]
 const puppeteer = require('puppeteer-core');
 const path = require('path');
 const fs = require('fs');

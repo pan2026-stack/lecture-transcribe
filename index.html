@@ -46,14 +46,26 @@
       <span class="ic">⟳</span>处理<span class="tab-badge hidden" id="jobBadge">0</span>
     </button>
     <div class="spacer"></div>
+    <button class="tab" id="btnPastNotes"><span class="ic">☰</span>旧笔记</button>
     <button class="tab" id="btnCamera"><span class="ic">◎</span>拍板书</button>
+    <button class="tab" id="btnScreenShot"><span class="ic">🖥</span>截图</button>
+    <button class="tab" id="btnPhoneImage"><span class="ic">🖼</span>手机图片</button>
     <button class="tab" id="btnSettings"><span class="ic">⚙</span>设置</button>
     <button class="tab" id="btnTheme" aria-label="切换深色/浅色"><span class="ic" id="themeIc">☾</span><span id="themeLabel">深色</span></button>
   </nav>
 
   <div class="body">
 
-    <div class="banner hidden" id="banner"></div>
+    <div class="banner hidden" id="banner">
+      <span class="banner-text" id="bannerText"></span>
+      <button class="btn btn-outline banner-action hidden" id="bannerAction" type="button">重试</button>
+    </div>
+
+    <div class="paste-hint" id="pasteHint">
+      <span class="ph-ic" aria-hidden="true">▧</span>
+      <span class="ph-text">手机图片：左侧「手机图片」或 Ctrl+V / 拖入</span>
+      <button class="ph-close" id="pasteHintClose" type="button" aria-label="关闭提示">×</button>
+    </div>
 
     <div class="draft-bar hidden" id="draftBar">
       <span class="db-dot" aria-hidden="true"></span>
@@ -98,6 +110,88 @@
     <p class="cp-note" id="camNote">截图会存进知识库附件，生成笔记时按时间插到对应章节</p>
   </div>
 
+  <!-- 手动框选截图：截取屏幕 / 窗口 / 标签页的某一块 -->
+  <div class="screen-panel hidden" id="screenPanel" role="dialog" aria-modal="true" aria-label="截取屏幕区域">
+    <div class="sp-head">
+      <span class="sp-title">截取屏幕</span>
+      <span class="sp-hint" id="spHint">在画面上拖拽框选需要嵌入的区域</span>
+      <button class="sp-close" id="spClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="sp-stage" id="spStage">
+      <div class="sp-frame" id="spFrame">
+        <video id="screenVideo" playsinline muted></video>
+        <div class="sp-select hidden" id="spSelect">
+          <span class="sp-size" id="spSize">0 × 0</span>
+        </div>
+      </div>
+      <div class="sp-wait" id="spWait">正在等待你选择要截取的屏幕 / 窗口…</div>
+    </div>
+    <div class="sp-foot">
+      <span class="sp-tip" id="spTip">拖拽框选，可重选；Esc 取消</span>
+      <span class="sp-dims" id="spDims"></span>
+      <button class="sp-btn ghost" id="spCancel" type="button">取消</button>
+      <button class="sp-btn primary" id="spCapture" type="button" disabled>截取</button>
+    </div>
+  </div>
+
+  <!-- 手机图片：左侧 tab 切换的浮动面板（无遮罩、可拖动、位置记忆） -->
+  <div class="phone-panel hidden" id="phonePanel" role="dialog" aria-label="手机图片">
+    <div class="pp-head">
+      <span class="pp-ic" aria-hidden="true">
+        <svg viewBox="0 0 16 16"><rect x="1.6" y="2.4" width="12.8" height="11.2" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="5.6" cy="6.3" r="1.15" fill="currentColor"/><path d="M2.5 11.6l3.4-3.3 2.2 2.1 2.3-2.2 3.2 3.3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+      </span>
+      <span class="pp-title">手机图片</span>
+      <span class="pp-count" id="phoneCount">0 张</span>
+      <button class="pp-close" id="phoneClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="phone-body">
+      <div class="phone-drop" id="phoneDrop" role="button" tabindex="0" aria-label="选择图片，或把图片拖进来">
+        <span class="phone-drop-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 15.2V4.6M8.2 8.2 12 4.4l3.8 3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.6 14.2v3.9a2.1 2.1 0 0 0 2.1 2.1h10.6a2.1 2.1 0 0 0 2.1-2.1v-3.9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </span>
+        <b>拖图片到这里</b>
+        <span class="phone-drop-sub">点击选择 / Ctrl+V</span>
+        <div class="phone-drop-progress hidden" id="phoneProgress" role="status" aria-live="polite">
+          <span class="phone-drop-track" aria-hidden="true"><i id="phoneProgressFill"></i></span>
+          <span class="phone-drop-ptext" id="phoneProgressText"></span>
+        </div>
+      </div>
+      <div class="pp-thumbs is-empty" id="phoneThumbs"></div>
+      <p class="pp-foot">原图保留在知识库；× 只移除本课记录</p>
+    </div>
+    <input type="file" id="phoneInput" accept="image/*" multiple hidden />
+  </div>
+
+  <!-- 往期笔记：听课页左侧「旧笔记」打开的只读浮窗（固定宽度/可拖动/位置记忆，不挡录音） -->
+  <div class="phone-panel past-panel hidden" id="pastNotesPanel" role="dialog" aria-label="往期笔记">
+    <div class="pp-head" id="pastNotesHead">
+      <span class="pp-ic" aria-hidden="true">
+        <svg viewBox="0 0 16 16"><path d="M2.2 3.3c1.7-.5 3.2-.2 4.4.7v8.1c-1.3-.8-2.8-1-4.4-.5V3.3Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M13.8 3.3c-1.7-.5-3.2-.2-4.4.7v8.1c1.3-.8 2.8-1 4.4-.5V3.3Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M6.6 4.6c.9.2 1.7.6 2.4 1.2" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
+      </span>
+      <span class="pp-title">往期笔记</span>
+      <span class="pp-count" id="pastNotesCount"></span>
+      <button class="pp-close" id="pastNotesClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="past-body">
+      <div class="past-search-row">
+        <input class="hist-search past-search" id="pastNotesSearch" placeholder="搜索课程名…" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="past-tabs" id="pastNotesTabs" role="group" aria-label="往期内容类型">
+        <button class="past-tab on" type="button" data-kind="笔记">笔记</button>
+        <button class="past-tab" type="button" data-kind="讲稿">讲稿</button>
+        <button class="past-tab" type="button" data-kind="转写稿">转写稿</button>
+      </div>
+      <div class="past-list" id="pastNotesList"></div>
+      <div class="past-preview hidden" id="pastNotesPreview">
+        <div class="past-preview-head">
+          <button class="past-back" id="pastNotesBack" type="button">← 列表</button>
+          <span class="past-preview-title" id="pastNotesPreviewTitle"></span>
+        </div>
+        <div class="past-preview-body" id="pastNotesPreviewBody"></div>
+      </div>
+    </div>
+  </div>
+
     <div class="cols">
       <!-- 左：工具条 + 转写 -->
       <div class="left">
@@ -119,8 +213,10 @@
           <div class="tx-head">
             <span class="tx-title" id="txTitle">转写记录</span><span class="tx-mode hidden" id="txMode">上次的记录</span>
             <div class="tx-tools">
+              <span class="lf-badge hidden" id="liveFixBadge" role="status" aria-live="polite" title="实时纠错（DeepSeek）"><i class="lf-dot" aria-hidden="true"></i><span id="liveFixBadgeText"></span></span>
               <label class="switch"><input type="checkbox" id="chkFollow" checked /><span>自动跟随</span></label>
               <button class="ghost" id="btnCopy">复制</button>
+              <button class="ghost" id="btnAnnotation" type="button" aria-expanded="false" aria-controls="annotationEditor">加批注</button>
             </div>
           </div>
           <div class="jobs-panel hidden" id="jobsPanel">
@@ -130,6 +226,7 @@
               <b id="jobsCount">没有正在处理的任务</b>
               <div class="jobs-list" id="jobsList"></div>
               <button class="jp-mini-btn" id="btnJobsHistory" type="button">历史</button>
+              <button class="jp-mini-btn" id="btnOrphans" type="button" title="找回刷新前留在 _audio 里的未识别录音">找回未识别音频</button>
             </div>
 
             <div class="jp-body">
@@ -158,13 +255,35 @@
             </div>
           </div>
 
+          <div class="yd-live hidden" id="ydLive" aria-live="polite" aria-atomic="true">
+            <div class="yd-sub">
+              <div class="yd-sub-text">
+                <div class="yd-src" id="ydSubSrc"></div>
+                <div class="yd-tr hidden" id="ydSubTr"></div>
+              </div>
+              <div class="yd-seg" id="ydBiSeg" role="group" aria-label="实时字幕显示">
+                <button type="button" data-bi="off" aria-pressed="false">仅原文</button>
+                <button type="button" data-bi="on" class="on" aria-pressed="true">原文+译文</button>
+              </div>
+            </div>
+            <span class="yd-live-state" id="ydLiveState"></span>
+          </div>
+
+          <form class="annotation-editor hidden" id="annotationEditor">
+            <label for="annotationText">批注 <time id="annotationTime"></time></label>
+            <textarea id="annotationText" rows="3" required></textarea>
+            <div class="annotation-actions">
+              <button class="ghost" id="btnAnnotationCancel" type="button">取消</button>
+              <button class="ghost" id="btnAnnotationSave" type="submit">保存批注</button>
+            </div>
+          </form>
           <div class="transcript" id="transcript">
             <p class="empty" id="emptyHint">点右下角的「开始听课」，允许麦克风，讲到哪记到哪。结束时这份稿子会存进知识库收件箱。</p>
           </div>
         </div>
 
         <div class="foot">
-          <span id="footInfo">录音在本机切片后只发给识别接口，两个 KEY 都存在本机 config.json。</span>
+          <span id="footInfo">录音在本机切片；识别默认在本机跑、不上传。KEY 都存在本机 config.json。</span>
           <span class="bg-job-status hidden" id="bgJobStatus"></span>
           <span class="saved hidden" id="savedPath"></span>
         </div>
@@ -396,7 +515,6 @@
         <button class="ghost hidden" id="btnRegenNotes">重新生成笔记</button>
         <span class="dl-group hidden" id="dlGroup">
           <button class="ghost" data-dl="docx">Word</button>
-          <button class="ghost" data-dl="pdf">PDF</button>
           <button class="ghost" data-dl="html">HTML</button>
         </span>
         <button class="ghost hidden" id="btnHistoryBack">← 列表</button>
@@ -431,7 +549,6 @@
       </div>
       <div class="notes-actions">
         <button class="ghost" id="btnDownloadNotes" data-fmt="docx">Word</button>
-        <button class="ghost" id="btnDownloadPdf" data-fmt="pdf">PDF</button>
         <button class="ghost" id="btnDownloadHtml" data-fmt="html">HTML</button>
         <button class="ghost" id="btnCopyNotes">复制</button>
       </div>
@@ -456,7 +573,7 @@
     <div class="cfg-head">
       <div>
         <h2>接口设置</h2>
-        <p class="cfg-sub">识别走 <code>/audio/transcriptions</code>，整理走 <code>/chat/completions</code></p>
+        <p class="cfg-sub">识别默认在本机跑（离线，录音不出这台电脑），整理走 <code>/chat/completions</code></p>
       </div>
       <button class="cfg-close" id="btnCfgClose" aria-label="关闭">×</button>
     </div>
@@ -466,18 +583,82 @@
         <div class="cfg-sec-head">
           <span class="cfg-dot"></span>
           <b>语音识别</b>
-          <span class="cfg-sec-note">硅基流动等 OpenAI 兼容接口</span>
+          <span class="cfg-sec-note" id="cfgAsrNote">本机离线 · 不上传</span>
         </div>
 
-        <label class="cfg-field">接口地址
-          <input id="cfgBaseUrl" placeholder="https://api.siliconflow.cn/v1" />
-        </label>
-        <label class="cfg-field">模型
-          <input id="cfgModel" placeholder="Qwen/Qwen3-ASR-1.7B" />
-        </label>
-        <label class="cfg-field">API Key
-          <input id="cfgKey" type="password" placeholder="留空表示不修改" autocomplete="off" />
-        </label>
+        <div class="cfg-mode">
+          <span class="cfg-mode-label">识别方式</span>
+          <div class="cfg-seg cfg-seg3" id="cfgAsrMode" role="group" aria-label="识别方式">
+            <button type="button" data-mode="local" class="on" aria-pressed="true">本地·15 秒切片<i>离线 · 默认</i></button>
+            <button type="button" data-mode="stream" aria-pressed="false">本地·流式<i>实时字幕 · 离线</i></button>
+            <button type="button" data-mode="youdao" aria-pressed="false">有道云·实时同传<i>实时字幕 · 需联网</i></button>
+          </div>
+        </div>
+
+        <div class="cfg-fix-row">
+          <label class="cfg-switch cfg-fix-switch" id="cfgLiveFixLabel">
+            <input type="checkbox" id="optLiveFix" />
+            <span class="cfg-track" aria-hidden="true"></span>
+            <span class="cfg-sw-text">实时纠错（DeepSeek）<i>对本地 15 秒 / 本地流式生效，用“笔记整理”的 DeepSeek Key</i></span>
+          </label>
+          <span class="cfg-fix-tip hidden" id="cfgLiveFixTip">有道云模式不适用</span>
+        </div>
+        <p class="cfg-asrstate" id="cfgAsrState">本地模型：检查中…</p>
+
+        <div id="cfgStreamFields" class="hidden">
+          <p class="cfg-ydnote" id="cfgStreamState">本地流式模型：检查中…</p>
+          <div class="cfg-stream-dl">
+            <button class="cfg-mini" id="btnModelDownload" type="button">下载模型（约 340MB）</button>
+            <div class="cfg-prog hidden" id="cfgModelProg" role="progressbar"
+                 aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="流式模型下载进度">
+              <div class="cfg-prog-track"><i id="cfgModelProgFill"></i></div>
+              <span class="cfg-prog-text" id="cfgModelProgText">0%</span>
+            </div>
+          </div>
+          <p class="cfg-ydnote">流式只出原文（本机不翻译）；正式稿仍由本地 15 秒切片生成，断网也不影响存稿。</p>
+        </div>
+
+        <div id="cfgYdFields" class="hidden">
+          <div class="cfg-grid2">
+            <label class="cfg-field">appKey
+              <input id="cfgYdKey" placeholder="有道应用 ID" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="cfg-field">appSecret
+              <span class="cfg-pass">
+                <input id="cfgYdSecret" type="password" placeholder="留空表示不修改" autocomplete="off" />
+                <button class="cfg-eye" id="btnYdEye" type="button" aria-label="显示 appSecret">显示</button>
+              </span>
+            </label>
+          </div>
+          <div class="cfg-ydrow">
+            <label class="cfg-field cfg-field-inline">模型
+              <select id="cfgYdModel">
+                <option value="fast">快速</option>
+                <option value="accurate">准确</option>
+              </select>
+            </label>
+            <label class="cfg-switch cfg-switch-inline">
+              <input type="checkbox" id="optYdTranslate" checked />
+              <span class="cfg-track" aria-hidden="true"></span>
+              <span class="cfg-sw-text">显示译文</span>
+            </label>
+            <button class="cfg-mini" id="btnYdTest" type="button">测试连接</button>
+          </div>
+          <p class="cfg-ydnote" id="cfgYdTestState"></p>
+          <p class="cfg-ydnote">实时字幕只当草稿；正式转写稿仍由本地 15 秒切片生成，断网也不影响存稿。</p>
+        </div>
+
+        <div id="cfgCloudFields">
+          <label class="cfg-field">接口地址
+            <input id="cfgBaseUrl" placeholder="https://api.siliconflow.cn/v1" />
+          </label>
+          <label class="cfg-field">模型
+            <input id="cfgModel" placeholder="Qwen/Qwen3-ASR-1.7B" />
+          </label>
+          <label class="cfg-field">API Key
+            <input id="cfgKey" type="password" placeholder="留空表示不修改" autocomplete="off" />
+          </label>
+        </div>
 
         <div class="cfg-grid2">
           <label class="cfg-field">最长一句（秒）
@@ -488,20 +669,27 @@
           </label>
         </div>
 
-        <label class="cfg-field">识别提示词
-          <input id="cfgPrompt" placeholder="以下是大学课堂的中文讲解……" />
-        </label>
+        <div id="cfgCloudPrompt">
+          <label class="cfg-field">识别提示词
+            <input id="cfgPrompt" placeholder="以下是大学课堂的中文讲解……" />
+          </label>
+        </div>
 
         <div class="cfg-switches">
           <label class="cfg-switch">
             <input type="checkbox" id="optKeepAudio" />
             <span class="cfg-track" aria-hidden="true"></span>
-            <span class="cfg-sw-text">保留录音片段<i>默认转完即删，不占空间</i></span>
+            <span class="cfg-sw-text">保留录音片段<i>默认在补识别结果存入转写稿后清理</i></span>
           </label>
           <label class="cfg-switch">
             <input type="checkbox" id="optBubbleSound" />
             <span class="cfg-track" aria-hidden="true"></span>
             <span class="cfg-sw-text">机器人提示音<i>它冒话时响一下</i></span>
+          </label>
+          <label class="cfg-switch">
+            <input type="checkbox" id="optDiarize" />
+            <span class="cfg-track" aria-hidden="true"></span>
+            <span class="cfg-sw-text">标出谁在说话（声纹）<i>长课会占用 CPU，标签可能停在旧结果</i></span>
           </label>
         </div>
       </section>
@@ -553,6 +741,8 @@
     </div>
 
     <p class="cfg-errbox hidden" id="cfgSaveErr"></p>
+
+    <p class="cfg-logtip" id="cfgLogTip"></p>
 
     <div class="cfg-foot">
       <div class="cfg-foot-left">

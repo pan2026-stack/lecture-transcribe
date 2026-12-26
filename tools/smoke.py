@@ -2,10 +2,11 @@
 import json
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:8787'
+BASE = sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:8899'
 ok = 0
 total = 0
 
@@ -77,6 +78,20 @@ def make_export(fmt, magic):
     return run
 
 
+def t_pdf_offline():
+    if not DOCS:
+        raise RuntimeError('没有可测文件')
+    path = DOCS[0]['path']
+    try:
+        call(f'/api/export?fmt=pdf&path=' + urllib.parse.quote(path))
+    except urllib.error.HTTPError as exc:
+        msg = json.loads(exc.read()).get('error', '')
+        assert exc.code == 400, f'HTTP {exc.code}'
+        assert msg == 'PDF 导出已下线，请用 Word 或 HTML', msg
+        return f'400 {msg}'
+    raise AssertionError('PDF 已下线，接口却返回了 200')
+
+
 def t_segments():
     st, _, body, _ = call('/api/segments?session=none')
     assert st == 200
@@ -119,7 +134,7 @@ check('GET /api/history', t_history)
 check('GET /api/doc', t_doc)
 check('GET /api/export html', make_export('html', b'<!DOCTYPE'))
 check('GET /api/export docx', make_export('docx', b'PK'))
-check('GET /api/export pdf', make_export('pdf', b'%PDF'))
+check('GET /api/export pdf → 400', t_pdf_offline)
 check('GET /api/segments', t_segments)
 check('GET /api/diarize', t_diarize)
 check('POST /api/words', t_words)

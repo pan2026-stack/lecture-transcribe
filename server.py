@@ -4,7 +4,9 @@
 
 职责：
   1. 托管静态页面（麦克风采集 + 实时字幕 UI）
-  2. 代理转发音频片段到「OpenAI 兼容」的语音识别接口，API Key 只留在本机
+  2. 识别音频片段：默认进程内本地模型（安装包内置 sherpa-onnx + SenseVoice，
+     离线、不出网）；「设置 → 识别方式」切到云端时才走 OpenAI 兼容接口，
+     API Key 只留在本机
   3. 把转写结果落盘为 markdown，方便随后让 AI 整理成课堂笔记
 
 启动：python server.py [--port 8787]
@@ -13,13 +15,18 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import base64
 import faulthandler
+import glob
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import ssl
+import struct
 import subprocess
 import sys
 import logging
@@ -35,6 +42,8 @@ import uuid
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from export import ANNOTATION_BLOCK_RE, annotation_text
+
 # 打包成 exe 后：静态文件在临时解包目录，配置和会话要留在 exe 旁边
 if getattr(sys, "frozen", False):
     BASE = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))   # 只读资源
@@ -44,6 +53,22 @@ else:
     DATA = BASE
 LOGS = BASE / "logs"
 LOG = logging.getLogger("lecture")
+
+# 本地识别引擎（安装包内置）：模型 + sherpa-onnx 都在 BASE 下面，进程内直接调用，
+# 不走 HTTP、不联网。导入失败（老版本目录里没有这些文件）时退回云端，别让服务起不来。
+try:
+    import local_asr
+except Exception as _local_asr_exc:      # noqa: BLE001
+    local_asr = None
+    print(f"[warn] 本地识别引擎不可用：{_local_asr_exc}", file=sys.stderr)
+
+# 本地流式识别（选项②）：实时字幕用，模型按需下载；缺文件只影响实时字幕，
+# 不影响 15 秒切片的正式稿。导入失败时 /api/asr-model/* 会明确报错。
+try:
+    import stream_asr
+except Exception as _stream_asr_exc:     # noqa: BLE001
+    stream_asr = None
+    print(f"[warn] 本地流式识别模块不可用：{_stream_asr_exc}", file=sys.stderr)
 
 # 进程被强杀时不会有任何 Python 异常；开 faulthandler 至少能留下原生崩溃栈。
 # 启动/退出也各记一行，方便判断“服务是死了还是被谁关了”。
@@ -131,13 +156,18 @@ def build_stamp() -> str:
     return time.strftime("%m-%d %H:%M:%S", time.localtime(max(exists) if exists else time.time()))
 
 DEFAULT_CONFIG = {
-    # 语音识别（OpenAI 兼容 /audio/transcriptions）
+    # 语音识别：local = 进程内本地模型（安装包内置，离线）；cloud = OpenAI 兼容接口。
+    # 留空 = 自动：本地模型在就用本地，没有就用云端（老配置升级后行为不变）
+    "asr_mode": "",
+    # 语音识别（OpenAI 兼容 /audio/transcriptions，仅 cloud 模式使用）
     "base_url": "https://api.siliconflow.cn/v1",
     "model": "XingChenAGI/XingChenASR-V3.2-Ultra",
     "api_key": "",
     "language": "zh",
     "segment_seconds": 15,
-    "keep_audio": False,   # 默认不保留录音片段，转完就删
+    "keep_audio": False,   # 补识别片段确认写入转写稿后才清理
+    # 声纹标注默认关闭：长课聚类会把 CPU 吃满、标签还会停在旧结果；开关留着
+    "diarize": False,
     "prompt": "以下是大学课堂的中文讲解，可能中英夹杂，保留专业术语、公式和符号。",
     "request_timeout": 90,
     # 笔记生成（DeepSeek /chat/completions）
@@ -149,10 +179,6 @@ DEFAULT_CONFIG = {
     "obsidian_inbox": "",
     # 重新生成时，把知识库里同名旧文件归档到 99-归档（不直接删）
     "archive_old_notes": True,
-    # 自动重启默认关闭；显式启用还必须由 DICT_SUPERVISED=1 声明外部守护。
-    # 无论旧配置 watchdog_strict 如何，近期有请求或有整理任务时均不退出。
-    "watchdog_restart": False,
-    "watchdog_strict": False,
     # 课堂截图存哪：相对知识库根目录的文件夹名（留空则存 sessions/shots/）
     "shot_dir": "attachments",
     # 截图在笔记里怎么引用：wiki 用 ![[文件名]]，md 用 ![](attachments/文件名)
@@ -162,7 +188,479 @@ DEFAULT_CONFIG = {
     "api_proxy": "auto",
     # 延伸阅读最多给几条；4 是「一屏扫完」的经验值，可改
     "reading_list_max": 4,
+    # 有道云实时同传（识别方式 = youdao）：只负责录音时的实时字幕草稿，
+    # 正式转写稿仍由上面的 15 秒切片管线（本地 SenseVoice）生成，两边互不依赖。
+    "yd_appkey": "",
+    "yd_secret": "",
+    # 只控制实时字幕显示：true = 原文+译文；false = 仅原文。
+    # 服务端始终订阅 /stream-si（识别+翻译），切换显示不用重连、不用重录。
+    "yd_translate": True,
+    "yd_model": "fast",     # fast = multi-lang-stream-fast-v1；accurate = multi-lang-stream-v1
+    # 本地·流式实时字幕的 DeepSeek 纠错（只影响实时字幕显示，正式稿/记录不变）
+    "live_fix": False,
 }
+
+
+# ---------------------------------------------------------------- 识别方式
+# local  = 进程内本地模型（不联网、不读 api_key），15 秒切片后逐段识别
+# cloud  = 老路子，POST 到 base_url
+# youdao = 有道云实时同传，只出录音时的实时字幕（草稿）；正式稿仍走本地 15 秒管线
+# stream = 本地流式实时字幕（选项②）：录音时走 /api/asr-stream?mode=local，
+#          正式稿仍然走本地 15 秒切片（和 youdao 同一条正式稿链路）
+ASR_MODES = ("local", "cloud", "youdao", "stream")
+LOCAL_PIPELINE_MODES = ("local", "youdao", "stream")
+
+
+def _local_asr_ready() -> bool:
+    """本地模型文件在不在（只查文件，不加载模型）"""
+    return local_asr is not None and local_asr.available()
+
+
+def _local_asr_status() -> dict:
+    """给 /api/health、/api/config 用的本地模型状态：{'ok','state','msg'}"""
+    if local_asr is None:
+        return {"ok": False, "state": "missing", "msg": "安装目录里没有 local_asr.py"}
+    try:
+        return local_asr.status()
+    except Exception as exc:            # noqa: BLE001
+        return {"ok": False, "state": "error", "msg": f"本地识别状态读取失败：{exc}"}
+
+
+def _stream_model_status() -> dict:
+    """本地·流式模型状态（只查文件，不加载模型）"""
+    if stream_asr is None:
+        return {"installed": False, "downloading": False, "downloaded": 0,
+                "total": 0, "error": "安装目录里没有 stream_asr.py"}
+    try:
+        return stream_asr.model_status()
+    except Exception as exc:            # noqa: BLE001
+        return {"installed": False, "downloading": False, "downloaded": 0,
+                "total": 0, "error": f"流式模型状态读取失败：{exc}"}
+
+
+def asr_mode(cfg: dict) -> str:
+    """实际生效的识别方式：显式配置优先；留空 = 有本地模型就用本地。"""
+    raw = str(cfg.get("asr_mode") or "").strip().lower()
+    if raw in ASR_MODES:
+        return raw
+    return "local" if _local_asr_ready() else "cloud"
+
+
+def _cloud_asr_ready(cfg: dict) -> bool:
+    return bool((cfg.get("base_url") or "").strip()) and bool((cfg.get("api_key") or "").strip())
+
+
+def _asr_log(msg: str) -> None:
+    """识别相关日志：只写 server.log，带 asr 前缀方便 grep。"""
+    _log(f"[asr] {msg}")
+
+
+# ---------------------------------------------------------------- 有道云实时同传
+# 用途：录音时的实时字幕（草稿）。服务端在这里和浏览器之间再转一道 WS：
+#   浏览器 --PCM 3200B/帧--> /api/asr-stream --原样转发--> 有道 /stream-si（识别+翻译）
+#   有道 --JSON--> 解析成统一结构 --text 帧--> 浏览器
+# 正式转写稿仍然走本地 15 秒切片（transcribe），这条链路断了对稿子没有影响。
+# 测试可用 LT_YD_BASE 指到本地 stub：LT_YD_BASE=ws://127.0.0.1:8899
+YD_BASE = (os.environ.get("LT_YD_BASE") or "wss://openapi.youdao.com").rstrip("/")
+YD_PATH_SI = "/stream-audio/stream-si"       # 识别 + 翻译（唯一链路）
+# 100ms / 帧：16k × 16bit × 单声道 = 3200 字节，这是有道要求的切帧粒度
+YD_FRAME_BYTES = 3200
+YD_FRAME_SEC = 0.1
+# asrModel 两档：fast 用得多且便宜；accurate 是标准版（同传文档里列的就是这两个）
+YD_MODELS = {
+    "fast": "multi-lang-stream-fast-v1",
+    "accurate": "multi-lang-stream-v1",
+}
+YD_SILENCE = b"\x00" * YD_FRAME_BYTES
+# 有道错误码 → 能直接读的中文；页面上「连接失败」的原文就来自这里，别只丢一个数字
+YD_ERR_TEXT = {
+    "101": "缺少必填参数",
+    "108": "应用 ID 无效：appKey 填错了，或者复制时带了空格",
+    "110": "未开通服务：有道智云控制台里没有开通「实时语音识别 / 同传」",
+    "202": "签名错误：appSecret 不对，或这台电脑的系统时间偏差太大",
+    "401": "账户欠费或额度已用完，先到有道智云控制台充值",
+    "411": "请求过于频繁，被有道限流了，等一会儿再试",
+    "901210": "静音超时：长时间没有声音，实时字幕已暂停",
+    "1001": "音频格式不对：必须是 16k / 16bit / 单声道 PCM",
+}
+
+
+def _yd_err_text(code) -> str:
+    """错误码 → 中文；认不出来的码也把数字带上，方便对文档。"""
+    code = str(code or "").strip()
+    if not code:
+        return "有道返回了错误，但没有给错误码"
+    return YD_ERR_TEXT.get(code) or f"有道返回错误码 {code}"
+
+
+def _yd_model_name(cfg: dict) -> str:
+    return YD_MODELS["accurate" if str(cfg.get("yd_model") or "") == "accurate" else "fast"]
+
+
+def _yd_ready(cfg: dict) -> bool:
+    """appKey + appSecret 都填了才算「配置好了」"""
+    return bool((cfg.get("yd_appkey") or "").strip()) and bool((cfg.get("yd_secret") or "").strip())
+
+
+def _mask_secret(value) -> str:
+    """给页面看的掩码：只留后 4 位，短 key 一律显示「已设置」。"""
+    v = (value or "").strip()
+    if not v:
+        return ""
+    return f"****{v[-4:]}" if len(v) >= 8 else "已设置"
+
+
+def yd_ws_url(cfg: dict) -> str:
+    """始终走 /stream-si（识别+翻译）。
+
+    yd_translate 只控制前端显不显示译文；录音中途从「仅原文」切「原文+译文」
+    也能立刻看到译文，不需要重连或重录。
+    """
+    return YD_BASE + YD_PATH_SI + "?" + urllib.parse.urlencode(_yd_query(cfg))
+
+
+def _yd_query(cfg: dict) -> dict:
+    """签名：sha256(appKey + salt + curtime + appSecret)，四个参数都放 query 里。
+
+    partialAsrRequired=true 才回半句（partial）；同传还要 resultType=event 才会
+    把 asr / trans 拆成两条事件推过来（entity 模式没有 partial，也拿不到逐句增量）。
+    """
+    appkey = (cfg.get("yd_appkey") or "").strip()
+    secret = (cfg.get("yd_secret") or "").strip()
+    salt = uuid.uuid4().hex
+    curtime = str(int(time.time()))
+    sign = hashlib.sha256((appkey + salt + curtime + secret).encode("utf-8")).hexdigest()
+    q = {"appKey": appkey, "salt": salt, "curtime": curtime, "sign": sign,
+         "asrModel": _yd_model_name(cfg), "partialAsrRequired": "true"}
+    # 双向互译：只给语言对，方向由上游按实际说话语言自动判（中文→英文 / 英文→中文）。
+    # 不要再用 from=auto&to=zh-CHS：那样英文课会被强行译成中文，中文课拿不到英文译文。
+    # 也不再按 yd_translate 切 /stream-asr：译文在整条连接里始终可用，前端只决定显不显示。
+    q.update({"langPair": "zh-CHS,en", "resultType": "event"})
+    return q
+
+
+def _yd_parse(raw) -> dict | None:
+    """有道回包 → 统一事件 {action,kind,segId,text,translation,partial,streamType,isEnd,...}
+
+    认两种格式（实测）：
+      1) 同传 resultType=event：平铺 {type:'asr'|'trans', segId, text, partial, streamType}
+      2) 纯识别：{action:'recognition', result:[{segId, st:{sentence, partial, translation}}]}
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    try:
+        obj = json.loads(raw)
+    except Exception:                      # 心跳/空包/非 JSON 都当没看见
+        return None
+    if not isinstance(obj, dict):
+        return None
+    action = str(obj.get("action") or "").strip().lower()
+    code = str(obj.get("errorCode") or "").strip()
+    if action == "error" or (code and code not in ("0", "None")):
+        # 上游的 error 字段是英文（invalid appKey），页面要能直接看懂：中文打头，原文附后
+        raw_msg = str(obj.get("error") or obj.get("message") or obj.get("msg") or "").strip()
+        msg = _yd_err_text(code)
+        if raw_msg and raw_msg != msg:
+            msg = f"{msg}（{raw_msg[:80]}）"
+        return {"action": "error", "errorCode": code or "error", "msg": msg,
+                "kind": "", "text": "", "translation": "", "partial": False, "isEnd": True}
+    if action == "started":
+        return {"action": "started", "errorCode": "0", "msg": "",
+                "kind": "", "text": "", "translation": "", "partial": False, "isEnd": False}
+    is_end = obj.get("isEnd") in (1, True, "1", "true", "True")
+
+    # ---- 格式 1：resultType=event 的平铺事件（同传）----
+    etype = str(obj.get("type") or "").strip().lower()
+    if etype in ("asr", "trans") and not obj.get("result"):
+        seg = obj.get("segId", obj.get("seg_id"))
+        try:
+            seg = int(seg)
+        except (TypeError, ValueError):
+            seg = None
+        return {"action": "recognition", "errorCode": "0", "msg": "", "kind": etype,
+                "segId": seg,
+                "text": str(obj.get("text") or "").strip() if etype == "asr" else "",
+                "translation": str(obj.get("text") or "").strip() if etype == "trans" else "",
+                "partial": bool(obj.get("partial", True)),
+                "streamType": str(obj.get("streamType") or "full").strip().lower(),
+                "isEnd": is_end}
+
+    # ---- 格式 2：action=recognition + result[].st（纯识别 / 老同传）----
+    text, translation, partial = "", "", False
+    seg = None
+    items = obj.get("result")
+    st = None
+    if isinstance(items, list) and items and isinstance(items[0], dict):
+        st = items[0].get("st")
+        seg = items[0].get("segId", items[0].get("seg_id"))
+    elif isinstance(items, dict):
+        st = items.get("st")
+        seg = items.get("segId", items.get("seg_id"))
+    if isinstance(st, list):
+        st = st[-1] if st else None
+    if isinstance(st, dict):
+        text = str(st.get("sentence") or st.get("text") or "").strip()
+        tr = st.get("translation")
+        if isinstance(tr, (list, tuple)):
+            tr = " ".join(str(x) for x in tr if x)
+        translation = str(tr or "").strip()
+        if "partial" in st:
+            partial = bool(st.get("partial"))
+        else:                              # 老字段：st.type 1=中间结果 0=定稿
+            partial = str(st.get("type", "1")) in ("1", "true", "True")
+    try:
+        seg = int(seg)
+    except (TypeError, ValueError):
+        seg = None
+    return {"action": "recognition", "errorCode": "0", "msg": "", "kind": "asr",
+            "segId": seg, "text": text, "translation": translation,
+            "partial": partial, "streamType": "full", "isEnd": is_end}
+
+
+def _yd_connect(url: str, timeout: float = 10.0):
+    """连有道。websockets 是延迟导入：没装也不影响别的功能，只在用时给明确提示。"""
+    try:
+        from websockets.sync.client import connect as _ws_connect
+    except Exception as exc:               # noqa: BLE001
+        raise RuntimeError(f"缺少 websockets 库（{exc}），实时同传不可用") from None
+    return _ws_connect(
+        url, open_timeout=timeout, close_timeout=2,
+        ping_interval=20, ping_timeout=20, max_size=None,
+        # 本机直连，别让系统代理把 WS 握手搅乱（有道走的是自己的域名）
+        proxy=None,
+        # websockets 17 用 user_agent_header；这里显式给一个，方便上游排查
+        user_agent_header="lecture-transcribe/1.0",
+    )
+
+
+def _yd_exc_text(exc: BaseException) -> str:
+    """连接失败的原因翻成人话（超时 / 拒绝 / DNS / TLS / 握手 401）。"""
+    name = type(exc).__name__
+    text = str(exc) or name
+    low = text.lower()
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status:
+        if status in (401, 403):
+            return f"有道拒绝了握手（HTTP {status}）：appKey/appSecret 或签名不对"
+        return f"有道拒绝了 WebSocket 握手（HTTP {status}）"
+    if name in ("TimeoutError", "Timeout") or "timed out" in low or "timeout" in low:
+        return "连接有道超时：检查网络/代理（也可关掉代理再试）"
+    if name == "InvalidStatus":
+        return f"有道拒绝了 WebSocket 握手：{text[:90]}"
+    if "nodename nor servname" in low or "getaddrinfo" in low or "name or service" in low:
+        return "有道域名解析失败：检查 DNS 或代理设置"
+    if "certificate" in low or "ssl" in low:
+        return f"有道 TLS 握手失败：{text[:90]}"
+    return f"连不上有道（{name}）：{text[:120]}"
+
+
+def youdao_test(cfg: dict, timeout: float = 8.0) -> dict:
+    """「测试连接」：发 0.5 秒静音，等到 started 就算通。
+
+    「测试连接」和录音时走同一条 /stream-si（识别+翻译）链路；
+    yd_translate 只影响前端显示，不再影响这里测哪条路径。
+    """
+    mode = "si"
+    res = {"ok": False, "errorCode": "", "msg": "", "mode": mode,
+           "model": _yd_model_name(cfg), "translate": True}
+    if not _yd_ready(cfg):
+        res["errorCode"] = "not-configured"
+        res["msg"] = "还没有填有道 appKey / appSecret：先在上面填好，再点「测试连接」。"
+        return res
+    url = yd_ws_url(cfg)
+    t0 = time.time()
+    try:
+        with _yd_connect(url, timeout=min(timeout, 10.0)) as ws:
+            # 0.5 秒静音（5 帧）：只为把 started 顶出来，不会产生识别内容。
+            # 上游可能在握手后立刻回错误并关连接（108/202），这时候发不出去很正常，别当失败。
+            for _ in range(5):
+                try:
+                    ws.send(YD_SILENCE)
+                except Exception:         # noqa: BLE001
+                    break
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    raw = ws.recv(timeout=max(0.5, deadline - time.time()))
+                except Exception as exc:  # noqa: BLE001  关连接：还没 started 就算失败
+                    res.update(errorCode="closed",
+                               msg=f"有道在 started 之前就关了连接（{type(exc).__name__}）")
+                    return res
+                obj = _yd_parse(raw)
+                if not obj:
+                    continue
+                if obj["action"] == "started":
+                    res.update(ok=True, errorCode="0", msg="连接成功",
+                               ms=int((time.time() - t0) * 1000))
+                    return res
+                if obj["action"] == "error":
+                    res.update(errorCode=obj["errorCode"], msg=obj["msg"])
+                    return res
+            res.update(errorCode="timeout",
+                       msg="连上了，但 8 秒内没等到 started（有道没回包，换网络/关代理再试）")
+    except Exception as exc:               # noqa: BLE001
+        if not res.get("msg"):
+            res.update(errorCode="connect", msg=_yd_exc_text(exc))
+    return res
+
+
+_YD_WORD_CH = re.compile(r"[A-Za-z0-9]")
+
+
+def _yd_join(base: str, piece: str) -> str:
+    """拼接增量：英文/数字之间补一个空格，中文直接接，标点前不补。
+
+    上游 streamType=increment 时给的是半截单词（"hello" + "world"），
+    直接加会变成 "helloworld"；中文两个片段之间反而不能插空格。
+    """
+    if not base:
+        return piece
+    if not piece:
+        return base
+    if piece[0].isspace() or base[-1].isspace():
+        return base + piece
+    if _YD_WORD_CH.match(base[-1]) and _YD_WORD_CH.match(piece[0]):
+        return base + " " + piece
+    return base + piece
+
+
+async def _yd_pump(url: str, frame_q: "queue.Queue", end_evt: threading.Event,
+                   out_q: "queue.Queue", stop_evt: threading.Event) -> None:
+    """一条连接的生命周期：发音频 → 收结果 → 统一成 {type,text,translation,segId,...}。
+
+    有道 event 模式把一句话拆成 asr / trans 两条事件、segId 由上游给：
+      - streamType=full  → 这句到目前为止的完整文本（替换）
+      - streamType=increment → 增量（追加，英文补空格）
+    这里按 segId 聚合，等 asr 的 partial=false 就是定稿（final）；trans 只补译文，
+    不会把已经定稿的行再打回 partial。合并型（result[].st 同时带 sentence 和
+    translation）也走这里，译文同样并入。
+
+    收尾：发了 {"end": "true"} 之后硬上限 4.0 秒（从结束帧真正发出去算），
+    到点就关；只要这期间拿到过文字就静默关闭，从头到尾一个字都没有才报 timeout。
+    关闭前补一条 isEnd=true 的 final，前端/测试都靠它判断「这轮结束了」。
+    """
+    import websockets
+
+    seg_text: dict = {}          # segId → 累计原文
+    seg_trans: dict = {}         # segId → 累计译文
+    seg_final: dict = {}         # segId → 是否已定稿
+    seg_order: list = []         # 老格式没有 segId 时按出现顺序补号
+    last_seg = 0
+    got_text = False
+    end_sent = {"at": 0.0}       # 结束帧真正发出去的时刻，收尾 4 秒从这里算
+
+    def push(msg_type: str, seg: int = 0, text: str = "", translation: str = "",
+             error_code: str = "0", msg: str = "", is_end: bool = False) -> None:
+        out_q.put({"type": msg_type, "text": text, "translation": translation,
+                   "segId": seg, "errorCode": error_code, "msg": msg,
+                   "isEnd": bool(is_end)})
+
+    def emit(seg: int) -> None:
+        nonlocal got_text
+        text, trans = seg_text.get(seg, ""), seg_trans.get(seg, "")
+        if not text and not trans:
+            return
+        got_text = True
+        push("final" if seg_final.get(seg) else "partial", seg=seg, text=text, translation=trans)
+
+    def apply_event(ev: dict):
+        """把一条 asr/trans 事件并进对应 segId；迟到的半句被丢弃时返回 None。"""
+        nonlocal last_seg
+        seg = ev.get("segId")
+        if seg is None:
+            # 老格式没给 segId：上一句定稿了就开新号，否则沿用
+            if not seg_order or seg_final.get(last_seg):
+                last_seg = (max(seg_order) if seg_order else 0) + 1
+                seg_order.append(last_seg)
+            seg = last_seg
+        else:
+            if seg not in seg_order:
+                seg_order.append(seg)
+            last_seg = seg
+        # 定稿之后迟到的 asr 半句是上游补发，绝不能把整句覆盖成半句
+        if ev["kind"] == "asr" and ev["partial"] and seg_final.get(seg):
+            return None
+        inc = ev["streamType"] == "increment"
+        text_piece = (ev.get("text") or "").strip()
+        trans_piece = (ev.get("translation") or "").strip()
+        if text_piece:
+            seg_text[seg] = _yd_join(seg_text.get(seg, ""), text_piece) if inc else text_piece
+        # 合并型（result[].st.translation）在同一包里就带译文；事件型 trans 走这里
+        if trans_piece:
+            seg_trans[seg] = _yd_join(seg_trans.get(seg, ""), trans_piece) if inc else trans_piece
+        # 只有 asr 的 partial=false 才能定稿；定稿后不再回退（trans 可能晚一点到）
+        if ev["kind"] == "asr" and not ev["partial"]:
+            seg_final[seg] = True
+        return seg
+
+    async def sender(ws) -> None:
+        while True:
+            try:
+                item = frame_q.get_nowait()
+            except queue.Empty:
+                if end_evt.is_set() and frame_q.empty():
+                    # 收尾帧：有道看到 {"end": "true"} 才会吐最后一段
+                    await ws.send('{"end": "true"}')
+                    end_sent["at"] = time.time()
+                    return
+                await asyncio.sleep(0.02)
+                continue
+            await ws.send(item)
+
+    try:
+        async with websockets.connect(
+            url, open_timeout=10, close_timeout=2,
+            ping_interval=20, ping_timeout=20, max_size=None, proxy=None,
+        ) as ws:
+            task = asyncio.create_task(sender(ws))
+            try:
+                while True:
+                    if stop_evt.is_set():      # 浏览器那头已经走了
+                        return
+                    # 收尾硬上限：从结束帧真正发出去那一刻算，满 4 秒一定关；
+                    # 连续来事件也挡不住这个判断（每轮循环都查，recv 最多阻塞 0.2s）
+                    sent_at = end_sent["at"]
+                    if sent_at and time.time() - sent_at >= 4.0:
+                        if not got_text:
+                            push("error", error_code="timeout",
+                                 msg="发完结束帧后 4 秒没有任何识别结果（静音或网络问题）")
+                        return
+                    try:
+                        raw = await asyncio.wait_for(
+                            ws.recv(), timeout=0.2 if sent_at else 0.5)
+                    except asyncio.TimeoutError:
+                        continue
+                    obj = _yd_parse(raw)
+                    if not obj:
+                        continue
+                    if obj["action"] == "started":
+                        push("started", msg="已连接")
+                        continue
+                    if obj["action"] == "error":
+                        push("error", error_code=obj["errorCode"], msg=obj["msg"],
+                             is_end=True)
+                        return
+                    seg = apply_event(obj)
+                    if seg is not None:
+                        emit(seg)
+                    if obj["isEnd"]:
+                        return
+            finally:
+                # 收尾补一条 isEnd 的 final：event 模式上游根本不会给 isEnd，
+                # 前端和测试都靠这条判断「这轮结束了」。
+                if got_text and end_sent["at"] and not stop_evt.is_set():
+                    push("final", seg=last_seg, text=seg_text.get(last_seg, ""),
+                         translation=seg_trans.get(last_seg, ""), is_end=True)
+                task.cancel()
+    except websockets.exceptions.ConnectionClosed:
+        # 正常收尾时上游先关连接，不算错误；还没收尾就断才是问题
+        if not end_evt.is_set():
+            push("error", error_code="closed", msg="有道那边把连接关了（实时字幕停，正式稿不受影响）",
+                 is_end=True)
+    except Exception as exc:               # noqa: BLE001
+        push("error", error_code="connect", msg=_yd_exc_text(exc), is_end=True)
+    finally:
+        stop_evt.set()
 
 NOTE_PROMPT = """你是课堂记录整理助手。下面是老师讲课的语音转写稿，来自实时识别，可能存在：口头语、重复、断句错误、同音错字、语序混乱。
 
@@ -178,7 +676,7 @@ NOTE_PROMPT = """你是课堂记录整理助手。下面是老师讲课的语音
 - 老师讲到一半回头补充、前后重复说明的同一件事，要合并到一起，按逻辑顺序重排，不要保留现场的来回跳跃。
 - 改成通顺的书面语，但**保留老师自己的讲法、举的例子和强调方式**，不要改写成教科书腔。
 - 不添加转写稿里没有的内容；听不清或明显残缺处标注 `[不清楚]`。
-- 合理分段，可用 `## 一、xxx` 这样的小标题，篇幅要和讲课内容量相当，不要压缩成提纲。
+- 合理分段，可用 `## 一、xxx [08:12]` 这样的小标题；方括号里的时间必须是该小节开头在转写稿里真实出现的时间（不要编造），标题文字照常写。
 
 【第二部分 · 结构化笔记】
 1. 最开头写 4 行元信息，格式固定：
@@ -279,8 +777,8 @@ class ConfigWriteError(RuntimeError):
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    """先写临时文件再 os.replace：写一半断电也不会留下坏掉的 config.json"""
-    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    """写入并同步独立的临时文件，再原子替换目标。"""
+    tmp = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex}")
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
@@ -355,6 +853,7 @@ def save_config(data: dict) -> dict:
     for key in (
         "base_url", "model", "api_key", "language", "prompt",
         "notes_base_url", "notes_model", "notes_api_key", "obsidian_inbox",
+        "yd_appkey", "yd_secret",
     ):
         if key in data and isinstance(data[key], str):
             # 从聊天窗口粘贴的 KEY 常带零宽空格/全角空格，肉眼看不出来但会让鉴权失败
@@ -368,6 +867,29 @@ def save_config(data: dict) -> dict:
             cfg["segment_seconds"] = max(2, min(30, int(data["segment_seconds"])))
         except (TypeError, ValueError):
             pass
+    if "asr_mode" in data:
+        # 只认 local / cloud / youdao / stream；给 "" 或 auto 表示恢复「自动」
+        _m = str(data.get("asr_mode") or "").strip().lower()
+        if _m in ASR_MODES:
+            cfg["asr_mode"] = _m
+        elif _m in ("", "auto"):
+            cfg["asr_mode"] = ""
+    if "diarize" in data:
+        # 显式布尔：前端没传这个字段时保持原值，不会因为保存别的配置被顺手打开
+        _dz = data.get("diarize")
+        cfg["diarize"] = _dz is True or str(_dz).strip().lower() in ("1", "true", "on", "yes")
+    if "yd_translate" in data:
+        # 只认显式传过来的值（只影响前端显示；服务端始终走 /stream-si），
+        # 别的设置项保存时不会把译文开关改掉。
+        _yt = data.get("yd_translate")
+        cfg["yd_translate"] = _yt is True or str(_yt).strip().lower() in ("1", "true", "on", "yes")
+    if "yd_model" in data:
+        # 只认两档；写错的值退回 fast，不要因为拼错把实时字幕整条弄坏
+        cfg["yd_model"] = "accurate" if str(data.get("yd_model") or "").strip().lower() == "accurate" else "fast"
+    if "live_fix" in data:
+        # 显式布尔：保存别的设置时不会把开关顺手拨回去
+        _lf = data.get("live_fix")
+        cfg["live_fix"] = _lf is True or str(_lf).strip().lower() in ("1", "true", "on", "yes")
     try:
         _atomic_write_text(CONFIG_PATH, json.dumps(cfg, ensure_ascii=False, indent=2))
     except OSError as exc:
@@ -395,7 +917,21 @@ def public_config(cfg: dict) -> dict:
     nkey = cfg.get("notes_api_key") or ""
     inbox = (cfg.get("obsidian_inbox") or "").strip()
     notes_dir, notes_source = _notes_target(cfg)
+    local_state = _local_asr_status()
     return {
+        # ---- 识别方式：local 时下面 base_url/model/has_key 只是「切回云端时用的旧值」 ----
+        "asr_mode": asr_mode(cfg),
+        "asr_local": local_state,               # {'ok','state'(idle/ready/loading/missing/error),'msg'}
+        # ---- 本地·流式（选项②）：实时字幕模型，需首次下载；正式稿不受影响 ----
+        "asr_stream": _stream_model_status(),
+        # ---- 有道云实时同传（youdao）：只回掩码，appSecret 绝不出服务端 ----
+        "has_yd": _yd_ready(cfg),
+        "yd_appkey_hint": _mask_secret(cfg.get("yd_appkey")),
+        "yd_secret_hint": _mask_secret(cfg.get("yd_secret")),
+        "yd_translate": cfg.get("yd_translate", True) is not False,
+        "yd_model": "accurate" if str(cfg.get("yd_model") or "") == "accurate" else "fast",
+        "live_fix": cfg.get("live_fix") is True,
+        "yd_model_name": YD_MODELS["accurate" if str(cfg.get("yd_model") or "") == "accurate" else "fast"],
         "base_url": cfg["base_url"],
         "model": cfg["model"],
         "language": cfg["language"],
@@ -409,6 +945,7 @@ def public_config(cfg: dict) -> dict:
         "notes_key_hint": f"****{nkey[-4:]}" if len(nkey) >= 8 else ("已设置" if nkey else ""),
         "obsidian_inbox": inbox,
         "keep_audio": bool(cfg.get("keep_audio")),
+        "diarize": bool(cfg.get("diarize")),
         "obsidian_ok": bool(inbox) and Path(inbox).expanduser().is_dir(),
         # ---- 落盘位置：前端可以直接告诉用户「文件到底在哪」 ----
         "data_dir": str(DATA),                 # 实际使用的数据目录
@@ -422,8 +959,8 @@ def public_config(cfg: dict) -> dict:
         "notes_dir_source": notes_source,      # "obsidian" 或 "sessions"
         "notes_fallback_dir": str(SESSIONS),   # 收件箱没配/不存在时的落点
         "default_inbox": str(_default_inbox()),# 建议给用户填的默认收件箱
-        # ---- 首次配置：两个 KEY 都没有才该自动弹向导 ----
-        "setup_required": not key and not nkey,
+        # ---- 首次配置：识别这侧能用（有 KEY 或本地模型就绪）就不该只为了它弹向导 ----
+        "setup_required": not nkey and not (key or (asr_mode(cfg) in LOCAL_PIPELINE_MODES and _local_asr_ready())),
         "version": _read_version(),   # 每次现读，改了 VERSION 不用重启
         "build": build_stamp(),
     }
@@ -506,8 +1043,23 @@ def _pick_text(payload) -> str:
 
 # ---------------------------------------------------------------- 声纹
 # 每段音频在识别时顺带算一个说话人向量，存内存；课后统一聚类
+# 默认关闭（config.diarize=false）：关闭时不算向量、不聚类、不起后台线程
 SPK_STORE: dict[str, dict[int, list[float]]] = {}
 SPK_LOCK = threading.Lock()
+
+
+def diarize_enabled() -> bool:
+    """声纹开关：每次现读 config.json，改了保存后无需重启就生效"""
+    try:
+        return bool(load_config().get("diarize"))
+    except Exception:
+        return False
+
+
+def _diarize_disabled() -> dict:
+    """关闭时的统一返回：不排队、不启动重算，前端看到 enabled=false 就停手"""
+    return {"enabled": False, "labels": {}, "count": 0,
+            "speakers": [], "assignments": {}}
 
 
 def speaker_vec(wav: bytes) -> list[float]:
@@ -522,6 +1074,9 @@ def speaker_vec(wav: bytes) -> list[float]:
 
 
 def remember_speaker(session_id: str, seq: int, wav: bytes) -> None:
+    # 关闭时连 embedding 都不做：2 小时 soak 里最贵的就是这一步
+    if not diarize_enabled():
+        return
     if not session_id:
         return
     vec = speaker_vec(wav)
@@ -532,7 +1087,9 @@ def remember_speaker(session_id: str, seq: int, wav: bytes) -> None:
 
 
 def export_doc(md_path: str, fmt: str) -> tuple[bytes, str, str]:
-    """把一篇 markdown 导出成 html / pdf / docx，返回 (内容, 文件名, MIME)"""
+    """把一篇 markdown 导出成 html / docx，返回 (内容, 文件名, MIME)"""
+    if fmt.lower() == "pdf":
+        raise RuntimeError("PDF 导出已下线，请用 Word 或 HTML")
     import export as ex  # noqa: WPS433
 
     src = Path(md_path)
@@ -549,7 +1106,7 @@ def export_doc(md_path: str, fmt: str) -> tuple[bytes, str, str]:
     if not any(resolved == r or resolved.is_relative_to(r) for r in roots):
         raise RuntimeError("只能导出会话目录或知识库里的文件")
 
-    md = src.read_text(encoding="utf-8")
+    md = src.read_bytes().decode("utf-8")
     title = (re.search(r"^#\s+(.+)$", md, re.M) or [None, src.stem])[1]
     title = re.sub(r'[\\/:*?"<>|]', "-", title.strip()) or src.stem
 
@@ -575,12 +1132,6 @@ def export_doc(md_path: str, fmt: str) -> tuple[bytes, str, str]:
         html = ex.md_to_html(md, title, images)
         return html.encode("utf-8"), f"{title}.html", "text/html; charset=utf-8"
 
-    if fmt == "pdf":
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "out.pdf"
-            ex.html_to_pdf(ex.md_to_html(md, title, images), out)
-            return out.read_bytes(), f"{title}.pdf", "application/pdf"
-
     if fmt == "docx":
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out.docx"
@@ -594,14 +1145,148 @@ def export_doc(md_path: str, fmt: str) -> tuple[bytes, str, str]:
 
 def diarize(session_id: str) -> dict:
     """把这一节存下来的向量聚成说话人，返回 {seq: 编号}"""
+    if not diarize_enabled():
+        return _diarize_disabled()
     with SPK_LOCK:
         vecs = dict(SPK_STORE.get(session_id) or {})
     if len(vecs) < 3:
-        return {"labels": {}, "count": 0}
+        return {"enabled": True, "labels": {}, "count": 0}
     import speaker as spk  # noqa: WPS433
     seqs = sorted(vecs)
-    labels = spk.cluster([vecs[k] for k in seqs])
-    return {"labels": {str(k): n for k, n in zip(seqs, labels)}, "count": len(set(labels))}
+    vec_list = [vecs[k] for k in seqs]
+    # 纯 Python 聚类是几十万次点积的长 CPU 循环，会一直抢 GIL。实测 700 段时
+    # /api/ping 会被拖到 300~400ms；每 256 次余弦让出 0.5ms，ping 回到 40ms 内，
+    # 聚类本身只多花零点几秒。没有 _cos 的旧版 speaker.py 就原样调用。
+    orig_cos = getattr(spk, "_cos", None)
+    if orig_cos is None:
+        labels = spk.cluster(vec_list)
+    else:
+        calls = 0
+
+        def _yield_cos(a, b):
+            nonlocal calls
+            calls += 1
+            if calls % 256 == 0:
+                time.sleep(0.0005)
+            return orig_cos(a, b)
+
+        spk._cos = _yield_cos
+        try:
+            labels = spk.cluster(vec_list)
+        finally:
+            spk._cos = orig_cos
+    return {"enabled": True, "labels": {str(k): n for k, n in zip(seqs, labels)},
+            "count": len(set(labels))}
+
+
+# ---------------------------------------------------------------- diarize 限流
+# 页面原先每来一段就查一次 /api/diarize；会话长了以后每次全量聚类要几十秒，
+# 请求叠请求把单核跑满、其它接口全部超时（页面误判“服务断线”）。
+# 现在改成：
+#   1) 请求永远只读缓存，立刻返回；没有结果时返回 pending，绝不在 handler 里聚类；
+#   2) 真正的聚类只在一个后台线程里排队跑，同一会话最多排一个（单飞）；
+#   3) 重算有窗口：距上次计算 < 30 秒，或新增向量 < 20 个，都直接返回缓存。
+_DIARIZE_CACHE: dict[str, dict] = {}
+_DIARIZE_RUNNING: set[str] = set()
+_DIARIZE_GEN: dict[str, int] = {}          # 会话清空时 +1，用来丢弃迟到的旧结果
+_DIARIZE_LOCK = threading.Lock()
+_DIARIZE_QUEUE: "queue.Queue[str]" = queue.Queue()
+_DIARIZE_WORKER = None
+_DIARIZE_MIN_INTERVAL = 30.0      # 同一会话最快 30 秒重算一次
+_DIARIZE_MIN_NEW = 20             # 新增向量不到 20 个也没必要重算
+
+
+def _diarize_empty() -> dict:
+    return {"enabled": True, "labels": {}, "count": 0}
+
+
+def _diarize_worker() -> None:
+    """唯一的聚类线程：排队取会话，算完再放下一个。"""
+    while True:
+        sid = _DIARIZE_QUEUE.get()
+        try:
+            # 开关在跑长课期间被关掉：已排队的会话直接丢弃，别再聚类
+            if not diarize_enabled():
+                continue
+            with _DIARIZE_LOCK:
+                gen = _DIARIZE_GEN.get(sid, 0)
+            with SPK_LOCK:
+                n = len(SPK_STORE.get(sid) or {})
+            if n < 3:
+                continue
+            started = time.time()
+            _log(f"[diarize] 开始重算 session={sid} n={n}")
+            try:
+                res = diarize(sid)
+            except Exception as exc:                  # 计算失败别拖垮服务
+                _log(f"[diarize] 计算失败 session={sid}：{exc}")
+                with _DIARIZE_LOCK:
+                    if _DIARIZE_GEN.get(sid, 0) != gen:
+                        continue
+                    prev = (_DIARIZE_CACHE.get(sid) or {}).get("res") or _diarize_empty()
+                    _DIARIZE_CACHE[sid] = {"n": n, "at": time.time(), "res": prev}
+            else:
+                with _DIARIZE_LOCK:
+                    if _DIARIZE_GEN.get(sid, 0) != gen:
+                        continue                      # 会话已经保存/清空，别把旧结果写回去
+                    _DIARIZE_CACHE[sid] = {"n": n, "at": time.time(), "res": res}
+                _log(f"[diarize] 重算完成 session={sid} n={n} 用时 {time.time() - started:.1f}s")
+        except Exception as exc:
+            _log(f"[diarize] 后台线程异常：{exc}")
+        finally:
+            with _DIARIZE_LOCK:
+                _DIARIZE_RUNNING.discard(sid)
+            _DIARIZE_QUEUE.task_done()
+
+
+def _ensure_diarize_worker() -> None:
+    global _DIARIZE_WORKER
+    # 关闭时不起线程：队列对象留在内存里，不占 CPU
+    if not diarize_enabled():
+        return
+    with _DIARIZE_LOCK:
+        if _DIARIZE_WORKER is not None and _DIARIZE_WORKER.is_alive():
+            return
+        _DIARIZE_WORKER = threading.Thread(
+            target=_diarize_worker, name="diarize-worker", daemon=True)
+        _DIARIZE_WORKER.start()
+
+
+def clear_speakers(session_id: str) -> None:
+    """会话保存/结束时把声纹和聚类结果一起丢掉，别让旧数据拖住内存。"""
+    if not session_id:
+        return
+    with SPK_LOCK:
+        SPK_STORE.pop(session_id, None)
+    with _DIARIZE_LOCK:
+        _DIARIZE_GEN[session_id] = _DIARIZE_GEN.get(session_id, 0) + 1
+        _DIARIZE_CACHE.pop(session_id, None)
+
+
+def _diarize_cached(session_id: str) -> dict:
+    if not diarize_enabled():
+        return _diarize_disabled()
+    if not session_id:
+        return _diarize_empty()
+    with SPK_LOCK:
+        n = len(SPK_STORE.get(session_id) or {})
+    if n < 3:
+        return _diarize_empty()
+    now = time.time()
+    with _DIARIZE_LOCK:
+        entry = _DIARIZE_CACHE.get(session_id)
+        # 无条件时间窗：最近 30 秒内算过，或只新增了不到 20 条向量，直接用缓存。
+        # 注意是 or：只要满足任一条就不再重算，避免“每来一段就重算一次”。
+        if entry and (now - entry.get("at", 0) < _DIARIZE_MIN_INTERVAL
+                      or n - entry.get("n", 0) < _DIARIZE_MIN_NEW):
+            return entry["res"]
+        if session_id not in _DIARIZE_RUNNING:
+            _DIARIZE_RUNNING.add(session_id)
+            _DIARIZE_QUEUE.put(session_id)
+    _ensure_diarize_worker()
+    if entry:
+        return entry["res"]
+    return {"enabled": True, "labels": {}, "count": 0, "pending": True}
 
 
 def _net_error_text(what: str, url: str, exc: Exception) -> str:
@@ -618,7 +1303,54 @@ def _net_error_text(what: str, url: str, exc: Exception) -> str:
 
 
 def transcribe(wav: bytes, language: str) -> str:
+    """识别一段 WAV。本地模式在进程内跑，不走 HTTP；本地不可用才回落云端。
+
+    返回纯文本（结构不变）。回落时往 _ASR_LAST 里留一条标记，供 /api/transcribe
+    在响应里带上 fallback:cloud。
+    """
     cfg = load_config()
+    mode = asr_mode(cfg)
+    t0 = time.time()
+    # youdao 只是录音时的实时字幕；stream 也只是实时字幕；正式稿永远走本地模型
+    # （B 方案），所以三种本地方案共用同一条 15 秒切片识别链路
+    if mode in LOCAL_PIPELINE_MODES:
+        try:
+            text = local_asr.transcribe(wav, language)
+        except local_asr.BadAudio as exc:
+            # 音频本身不合法：发到云端也一样失败，别白传出去
+            _asr_log(f"mode=local ok=False bad_audio={exc} {int((time.time()-t0)*1000)}ms")
+            raise RuntimeError(f"本地识别无法处理这段音频：{exc}") from None
+        except Exception as exc:          # noqa: BLE001  模型缺失 / 加载失败 / 推理异常
+            reason = str(exc) or exc.__class__.__name__
+            if not _cloud_asr_ready(cfg):
+                _asr_log(f"mode=local ok=False fallback=none reason={reason}")
+                raise RuntimeError(
+                    f"本地识别不可用：{reason}\n"
+                    "安装包里的 models/sensevoice 可能缺失；可在「设置 → 识别方式」"
+                    "切到云端接口（需要接口地址和 KEY）。"
+                ) from None
+            _asr_log(f"mode=local ok=False fallback=cloud reason={reason}")
+            text = _cloud_transcribe(cfg, wav, language)
+            _ASR_LAST.fallback = "cloud"
+            _ASR_LAST.reason = reason
+            _asr_log(f"mode=cloud(fallback) ok=True chars={len(text)} "
+                     f"{int((time.time()-t0)*1000)}ms")
+            return text
+        _ASR_LAST.fallback = ""
+        _asr_log(f"mode=local ok=True chars={len(text)} {int((time.time()-t0)*1000)}ms")
+        return text
+
+    text = _cloud_transcribe(cfg, wav, language)
+    _asr_log(f"mode=cloud ok=True chars={len(text)} {int((time.time()-t0)*1000)}ms")
+    return text
+
+
+# 最近一次识别的附加信息：按线程存，避免并发请求互相覆盖
+_ASR_LAST = threading.local()
+
+
+def _cloud_transcribe(cfg: dict, wav: bytes, language: str) -> str:
+    """老路子：POST 到 OpenAI 兼容的 /audio/transcriptions。"""
     key = cfg.get("api_key") or ""
     if not key:
         raise RuntimeError("尚未配置 API Key：请点右上角「设置」填入后保存。")
@@ -766,12 +1498,16 @@ def _unique(path: Path) -> Path:
 def _purge_old_sessions(label: str, title: str, keep_name: str) -> None:
     """sessions 里的文件名是「时间戳-标题-label.md」，和知识库的 glob 不一样"""
     safe = _safe_name(title) or "课堂记录"
-    for f in SESSIONS.glob(f"*-{safe}-{label}.md"):
+    for f in SESSIONS.glob(f"*-{glob.escape(safe[:40])}-{label}.md"):
         if f.name == keep_name:
             continue
         try:
-            f.unlink()
-        except OSError:
+            # Different titles can have the same sanitized or truncated filename.
+            with f.open(encoding="utf-8") as fh:
+                old_title = next((line.rstrip("\n") for line in fh if line.startswith("# ")), "")
+            if old_title == f"# {title}":
+                f.unlink()
+        except (OSError, UnicodeError):
             pass
 
 
@@ -804,7 +1540,7 @@ def _archive_old_notes(cfg: dict, label: str, title: str, keep: Path) -> list[st
         return []
 
     safe = _safe_name(title) or "课堂记录"
-    pattern = f"{label}-{safe}-*.md"
+    pattern = f"{label}-{glob.escape(safe)}-*.md"
     archive_root = vault / "99-归档" / time.strftime("%Y-%m")
     moved = []
     for f in vault.rglob(pattern):
@@ -868,17 +1604,46 @@ def save_shot(data: bytes, sec: float, title: str = "", ext: str = "jpg") -> dic
             rel = str(path.relative_to(vault)).replace("\\", "/")
         except ValueError:
             rel = path.name
+    else:
+        try:
+            rel = str(path.relative_to(SESSIONS)).replace("\\", "/")
+        except ValueError:
+            rel = path.name
     return {"name": name, "path": str(path), "rel": rel, "sec": round(float(sec), 1)}
 
 
+_SHOT_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+
+
 def shot_file(name: str) -> Path | None:
-    """按文件名取截图，禁止目录穿越"""
-    safe = os.path.basename(name or "")
-    if not safe or safe != name:
+    """按文件名或相对路径取截图，禁止目录穿越。
+
+    讲稿/笔记里的引用可能是带目录的相对路径（vault 模式是
+    attachments/xxx.jpg，没有 vault 时是 shots/xxx.jpg）；页面预览会把
+    整条引用交给 /api/shot，所以这里要能按知识库根目录和 sessions 解析，
+    同时仍然拒绝绝对路径和任何 `..`。
+    """
+    raw = str(name or "").strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
         return None
-    for folder in (_shot_dir(), SESSIONS / "shots"):
-        candidate = folder / safe
-        if candidate.is_file():
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    rel = Path(*parts)
+    if rel.suffix.lower() not in _SHOT_EXTS:
+        return None
+    roots = [_shot_dir(), SESSIONS / "shots"]
+    vault = _vault_root()
+    if vault:
+        roots.append(vault)
+    roots.append(SESSIONS)
+    for root in roots:
+        try:
+            base = root.resolve()
+            candidate = (base / rel).resolve()
+        except OSError:
+            continue
+        if candidate.is_relative_to(base) and candidate.is_file():
             return candidate
     return None
 
@@ -890,13 +1655,166 @@ def _mmss(sec: float) -> str:
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
-def insert_shots(markdown: str, shots: list) -> str:
-    """把截图按时间插到对应章节末尾；没有章节就用文末附录"""
+def _shot_link(name: str, md_dir: Path | None, style: str) -> str:
+    """生成截图引用：vault 内用 vault 相对路径；没有 vault 时用 md 所在目录的相对路径。"""
+    path = shot_file(name)
+    if not path:
+        return ""
+    vault = _vault_root()
+    if vault:
+        try:
+            rel = str(path.relative_to(vault)).replace("\\", "/")
+        except ValueError:
+            rel = ""
+        if rel:
+            return f"![[{rel}]]" if style == "wiki" else f"![]({rel})"
+    if md_dir is not None:
+        try:
+            rel = os.path.relpath(path, md_dir).replace("\\", "/")
+        except ValueError:
+            rel = path.name
+    else:
+        rel = path.name
+    return f"![[{rel}]]" if style == "wiki" else f"![]({rel})"
+
+
+def _clock_sec(text: str) -> int | None:
+    try:
+        parts = [int(x) for x in str(text).split(":")]
+    except (TypeError, ValueError):
+        return None
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return None
+
+
+_TIME_MARK_RE = re.compile(r"\[\[\d{1,3}:\d{2}(?::\d{2})?\]\]\s*")
+
+
+def _shot_terms(text: str) -> set[str]:
+    """截图语境与候选段落共用的词集合：优先 jieba，装不上就退回中文 2-gram。"""
+    text = _TIME_MARK_RE.sub(" ", str(text or ""))
+    text = re.sub(r"\[\d{1,3}:\d{2}(?::\d{2})?\]", " ", text)
+    try:
+        jieba = _jieba()
+    except Exception:                       # noqa: BLE001 没装 jieba 也要能定位
+        jieba = None
+    if jieba is not None:
+        terms = {w.strip() for w in jieba.lcut(text)
+                 if len(w.strip()) >= 2 and not _is_noise(w.strip())}
+        if terms:
+            return terms
+    chars = "".join(ch for ch in text if "\u4e00" <= ch <= "\u9fff")
+    return {chars[i:i + 2] for i in range(len(chars) - 1)}
+
+
+def _transcript_window(transcript: str, sec: float,
+                       before: int = 60, after: int = 120) -> str:
+    """取转写稿里 [sec-60, sec+120] 秒的文本，作为这张图的语境。"""
+    hits = []
+    for line in str(transcript or "").splitlines():
+        m = re.match(r"^\[(\d{1,3}:\d{2}(?::\d{2})?)\]\s*(.*)$", line.strip())
+        if not m:
+            continue
+        at = _clock_sec(m.group(1))
+        if at is not None and sec - before <= at <= sec + after:
+            hits.append(m.group(2).strip())
+    return " ".join(h for h in hits if h)
+
+
+def _transcript_span(transcript: str) -> float:
+    """转写稿最后一个时间戳，用来把秒数换算成全文比例。"""
+    last = 0.0
+    for line in str(transcript or "").splitlines():
+        m = re.match(r"^\[(\d{1,3}:\d{2}(?::\d{2})?)\]", line.strip())
+        if m:
+            at = _clock_sec(m.group(1))
+            if at is not None:
+                last = max(last, float(at))
+    return last
+
+
+def _content_paragraphs(lines: list[str]) -> list[tuple[int, str]]:
+    """讲稿正文候选段落：(最后一行行号, 文本)，跳过标题、图片、引用和空行。"""
+    paras = []
+    buf = []
+    end = -1
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith("![") or s.startswith(">"):
+            if buf:
+                text = " ".join(buf)
+                if len(text) >= 10:
+                    paras.append((end, text))
+                buf = []
+            continue
+        buf.append(s)
+        end = idx
+    if buf:
+        text = " ".join(buf)
+        if len(text) >= 10:
+            paras.append((end, text))
+    return paras
+
+
+def _content_shot_targets(lines: list[str], items: list,
+                          transcript: str) -> dict[int, list]:
+    """无时间锚点的截图：按转写稿和段落的词重叠找最相关段落。
+
+    返回 {插入位置行号: [(sec, name)]}；全 0 分时按时间比例均匀落到段落。
+    没有可用段落时返回空 dict，调用方回退文末附录。
+    """
+    paras = _content_paragraphs(lines)
+    if not paras:
+        return {}
+    para_terms = [_shot_terms(text) for _, text in paras]
+    span_sec = max([_transcript_span(transcript), 1.0] + [float(sec) for sec, _ in items])
+    targets: dict[int, list] = {}
+    zero: list[tuple[float, str]] = []
+
+    for sec, name in items:
+        context = _transcript_window(transcript, sec)
+        terms = _shot_terms(context) if context else set()
+        scores = [sum(len(t) for t in terms & pt) for pt in para_terms]
+        best = max(scores) if scores else 0
+        if best <= 0:
+            zero.append((sec, name))
+            continue
+        # 并列时选离时间比例最近的那段；再并列取靠前的，保证结果稳定
+        want = min(1.0, max(0.0, sec / span_sec)) * (len(paras) - 1)
+        idx = max(range(len(paras)), key=lambda i: (scores[i], -abs(i - want), -i))
+        targets.setdefault(paras[idx][0] + 1, []).append((sec, name))
+        _log(f"[shots] 截图 {_mmss(sec)} 按内容插到第 {idx + 1}/{len(paras)} 段"
+             f"（得分 {scores[idx]}）")
+
+    # 全 0 分：按时间先后均匀铺到段落，避免又全堆一起
+    n = len(zero)
+    for order, (sec, name) in enumerate(zero):
+        if n > 1:
+            ratio = order / (n - 1)
+        else:
+            ratio = min(1.0, max(0.0, sec / span_sec))
+        idx = round(ratio * (len(paras) - 1))
+        targets.setdefault(paras[idx][0] + 1, []).append((sec, name))
+        _log(f"[shots] 截图 {_mmss(sec)} 无词重叠，按时间比例放到第 {idx + 1}/{len(paras)} 段")
+    return targets
+
+
+def insert_shots(markdown: str, shots: list, md_dir: Path | None = None,
+                 kind: str | None = None, transcript: str | None = None) -> str:
+    """把截图按时间插到对应章节末尾；没有时间锚点的按内容找段落。
+
+    md_dir 是最终 md 文件所在目录：没有 vault 时用它算相对路径，
+    避免 sessions/shots 的图片被写成不存在的 /attachments/...
+    transcript 只给讲稿用：没有时间锚点的图按上下文词重叠插到相关段落，
+    仍然找不到时退回文末附录。
+    """
     if not shots:
         return markdown
     cfg = load_config()
     style = str(cfg.get("shot_link_style") or "wiki").strip().lower()
-    prefix = "/" + str(cfg.get("shot_dir") or "attachments").strip("/")
     items = []
     skipped = []
     for raw in shots:
@@ -920,7 +1838,9 @@ def insert_shots(markdown: str, shots: list) -> str:
     items.sort()
 
     def block(sec: float, name: str) -> str:
-        link = f"![[{name}]]" if style == "wiki" else f"![]({prefix}/{name})"
+        link = _shot_link(name, md_dir, style)
+        if not link:
+            return ""
         return f"{link}\n> 截图 {_mmss(sec)}\n"
 
     lines = markdown.split("\n")
@@ -931,21 +1851,34 @@ def insert_shots(markdown: str, shots: list) -> str:
             hit = list(re.finditer(r"\[(\d{1,3}:\d{2}(?::\d{2})?)\]", line))[-1:] or [None]
             hit = hit[0]
             if hit:
-                parts = [int(x) for x in hit.group(1).split(":")]
-                sec = parts[0] * 60 + parts[1] if len(parts) == 2 else parts[0] * 3600 + parts[1] * 60 + parts[2]
+                sec = _clock_sec(hit.group(1))
                 heads.append((idx, sec))
             else:
                 heads.append((idx, None))
 
-    # 没有带时间的章节：整段挂到文末
-    if not any(sec is not None for _, sec in heads):
+    use_content = kind == "原文" and bool(str(transcript or "").strip())
+    has_timed = any(sec is not None for _, sec in heads)
+
+    # 一个时间锚点都没有：有 transcript 就按内容找段落，否则保持文末附录
+    if not has_timed and not use_content:
+        if kind == "原文":
+            _log(f"[shots] 讲稿 {len(items)} 张无锚点，放文末附录")
         tail = "\n\n## 课堂截图\n\n"
-        tail += "\n".join(block(sec, name) for sec, name in items)
-        return markdown.rstrip() + "\n" + tail
+        body = "\n".join(block(sec, name) for sec, name in items)
+        if not body.strip():
+            return markdown
+        return markdown.rstrip() + "\n" + tail + body
+
+    if not has_timed:
+        _log(f"[shots] 讲稿 {len(items)} 张无时间锚点，按内容找相关段落")
+    elif kind == "原文":
+        no_anchor = sum(1 for _, sec in heads if sec is None)
+        if no_anchor:
+            _log(f"[shots] 讲稿有 {no_anchor} 个章节无时间锚点；相关截图可能落到相邻章节或文末")
 
     # 给每张图找归属章节
     groups = {}
-    early = []
+    orphans = []
     for sec, name in items:
         # 章节可能按知识逻辑排序（时间不单调），所以要看全部标题取「≤sec 且时间最大」的那个
         target = None
@@ -957,28 +1890,270 @@ def insert_shots(markdown: str, shots: list) -> str:
                 best = head_sec
                 target = idx
         if target is None:
-            early.append((sec, name))      # 比第一个带时间章节还早，统一进文末附录
+            orphans.append((sec, name))    # 没锚点/比第一章早，交给内容定位
             continue
         groups.setdefault(target, []).append((sec, name))
 
-    # 从后往前插，避免行号错位
-    for target in sorted(groups, reverse=True):
+    # 锚点章节的插入位置：章节最后一个非空行之后
+    inserts: dict[int, list] = {}
+    for target, group in groups.items():
         end = len(lines)
         for idx in range(target + 1, len(lines)):
             if lines[idx].startswith("## "):
                 end = idx
                 break
-        insert_at = end
-        while insert_at > target + 1 and not lines[insert_at - 1].strip():
-            insert_at -= 1
-        block_text = "\n" + "\n".join(block(sec, name) for sec, name in sorted(groups[target]))
-        lines.insert(insert_at, block_text)
+        pos = end
+        while pos > target + 1 and not lines[pos - 1].strip():
+            pos -= 1
+        inserts.setdefault(pos, []).extend(group)
+
+    # 没有锚点的图：讲稿按内容找段落，其它文档仍放文末附录
+    appendix = []
+    if orphans:
+        if use_content:
+            content_targets = _content_shot_targets(lines, orphans, transcript)
+            if content_targets:
+                for pos, group in content_targets.items():
+                    inserts.setdefault(pos, []).extend(group)
+            else:
+                appendix = orphans
+        else:
+            appendix = orphans
+
+    # 从后往前插，避免行号错位
+    for pos in sorted(inserts, reverse=True):
+        blocks = [b for b in (block(sec, name) for sec, name in sorted(inserts[pos])) if b]
+        if not blocks:
+            continue
+        lines.insert(pos, "\n" + "\n".join(blocks))
 
     text = "\n".join(lines)
-    if early:
-        text = text.rstrip() + "\n\n## 课堂截图\n\n" + "\n".join(
-            block(sec, name) for sec, name in sorted(early))
+    if appendix:
+        body = "\n".join(block(sec, name) for sec, name in sorted(appendix))
+        if body.strip():
+            text = text.rstrip() + "\n\n## 课堂截图\n\n" + body
     return text
+
+
+def insert_shots_after_lines(lines: list[str], shots: list,
+                             md_dir: Path | None = None) -> list[str]:
+    """转写稿专用：把截图插到时间最接近的 `[mm:ss]` 行之后。
+
+    没有 `[mm:ss]` 行时退回文末「## 课堂截图」附录；同一行多张按 sec 排序。
+    """
+    if not shots:
+        return lines
+    cfg = load_config()
+    style = str(cfg.get("shot_link_style") or "wiki").strip().lower()
+    items = []
+    for raw in shots:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or "").strip()
+        if not name or not shot_file(name):
+            continue
+        try:
+            sec = float(raw.get("sec") or 0)
+        except (TypeError, ValueError):
+            sec = 0.0
+        items.append((sec, name))
+    if not items:
+        return lines
+    items.sort()
+    linked = []
+    for sec, name in items:
+        link = _shot_link(name, md_dir, style)
+        if link:
+            linked.append((sec, name, link))
+    if not linked:
+        return lines
+
+    anchors = []
+    for idx, line in enumerate(lines):
+        m = re.match(r"^\[(\d{1,3}:\d{2}(?::\d{2})?)\]", line)
+        if m:
+            sec = _clock_sec(m.group(1))
+            if sec is not None:
+                anchors.append((idx, sec))
+    if not anchors:
+        body = "\n".join(f"{link}\n> 截图 {_mmss(sec)}" for sec, _, link in linked)
+        if body.strip():
+            lines += ["", "## 课堂截图", "", body]
+        return lines
+
+    groups = {}
+    for sec, name, link in linked:
+        # 最接近的一行；同一距离取更靠前的那行，保证结果稳定
+        idx, _ = min(anchors, key=lambda a: (abs(a[1] - sec), a[0]))
+        groups.setdefault(idx, []).append((sec, name, link))
+
+    for idx in sorted(groups, reverse=True):
+        pos = idx + 1
+        # 有翻译行的，插在翻译行后面，别把原文和译文隔开
+        if pos < len(lines) and lines[pos].lstrip().startswith("↳"):
+            pos += 1
+        block = "\n".join(f"{link}\n> 截图 {_mmss(sec)}"
+                          for sec, _, link in sorted(groups[idx]))
+        if block:
+            lines.insert(pos, "\n" + block + "\n")
+    return lines
+
+
+def _backfill_target(raw: str) -> Path:
+    """校验回填目标：只能是知识库或 sessions 里的 .md。
+
+    绝对路径只有在落进这两个根目录时才允许（前端拿到的是接口返回的绝对路径）；
+    带 `..` 的路径、非 .md、根本身以外的绝对路径一律拒绝。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("路径不能为空")
+    normalized = text.replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError("路径里不能有 ..")
+    if Path(text).suffix.lower() != ".md":
+        raise ValueError("只能写入 .md 文件")
+
+    roots = [SESSIONS.resolve()]
+    vault = _vault_root()
+    if vault:
+        roots.append(vault.resolve())
+
+    candidate = Path(text)
+    if candidate.is_absolute():
+        resolved = candidate.resolve(strict=False)
+    else:
+        resolved = None
+        for root in (DATA, vault):
+            if root is None:
+                continue
+            probe = (root / candidate).resolve(strict=False)
+            if probe.is_file():
+                resolved = probe
+                break
+        if resolved is None:
+            resolved = (DATA / candidate).resolve(strict=False)
+
+    if not any(resolved == root or resolved.is_relative_to(root) for root in roots):
+        raise PermissionError("只能写会话目录或知识库里的文件")
+    return resolved
+
+
+def _insert_shot_into_section(markdown: str, link: str, sec: float) -> str:
+    """按 `[mm:ss]` 章节锚点把一张图插到章节末尾；没锚点就放文末「## 课堂截图」。"""
+    block = f"{link}\n> 截图 {_mmss(sec)}"
+    lines = markdown.split("\n")
+    heads = []
+    for idx, line in enumerate(lines):
+        if not line.startswith("## "):
+            continue
+        hits = [_clock_sec(m.group(1))
+                for m in re.finditer(r"\[(\d{1,3}:\d{2}(?::\d{2})?)\]", line)]
+        hits = [h for h in hits if h is not None]
+        heads.append((idx, max(hits) if hits else None))
+
+    target = None
+    best = None
+    for idx, head_sec in heads:
+        if head_sec is None or head_sec > sec:
+            continue
+        if best is None or head_sec > best:
+            best = head_sec
+            target = idx
+
+    def section_end(idx: int) -> int:
+        end = len(lines)
+        for j in range(idx + 1, len(lines)):
+            if lines[j].startswith("## "):
+                end = j
+                break
+        at = end
+        while at > idx + 1 and not lines[at - 1].strip():
+            at -= 1
+        return at
+
+    if target is not None:
+        insert_at = section_end(target)
+    else:
+        shots_head = next((i for i, line in enumerate(lines)
+                           if line.strip() == "## 课堂截图"), None)
+        if shots_head is None:
+            body = markdown.rstrip()
+            sep = "\n\n" if body else ""
+            return f"{body}{sep}## 课堂截图\n\n{block}\n"
+        insert_at = section_end(shots_head)
+
+    lines.insert(insert_at, "\n" + block + "\n")
+    return "\n".join(lines)
+
+
+def backfill_shot(payload: dict) -> dict:
+    """把已经存进知识库的图片补插进已存在的讲稿 / 笔记 / 转写稿。"""
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise ValueError("缺少图片文件名")
+    if not shot_file(name):
+        raise ValueError("找不到这张图片，先把图片存进知识库")
+    try:
+        sec = float(payload.get("sec") or 0)
+    except (TypeError, ValueError):
+        raise ValueError("sec 必须是数字")
+    sec = max(0.0, sec)
+
+    raw_paths = payload.get("paths")
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise ValueError("paths 必须是非空数组")
+    if len(raw_paths) > 50:
+        raise ValueError("一次最多回填 50 个文件")
+
+    targets: list[Path] = []
+    for raw in raw_paths:
+        path = _backfill_target(raw)
+        if path not in targets:
+            targets.append(path)
+
+    style = str(load_config().get("shot_link_style") or "wiki").strip().lower()
+    updated: list[str] = []
+    skipped: list[str] = []
+    for path in targets:
+        if not path.is_file():
+            skipped.append(str(path))
+            continue
+        try:
+            text = path.read_bytes().decode("utf-8")
+        except OSError:
+            skipped.append(str(path))
+            continue
+        if name in ANNOTATION_BLOCK_RE.sub("", text):
+            skipped.append(str(path))      # 幂等：这张图已经在文件里了
+            continue
+        link = _shot_link(name, path.parent, style)
+        if not link:
+            skipped.append(str(path))
+            continue
+        new_text = _insert_shot_into_section(text, link, sec)
+        if new_text == text:
+            skipped.append(str(path))
+            continue
+
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.name}.bak-{stamp}")
+        n = 1
+        while backup.exists():
+            backup = path.with_name(f"{path.name}.bak-{stamp}-{n}")
+            n += 1
+        try:
+            shutil.copy2(path, backup)
+            _atomic_write_text(path, new_text)
+        except OSError as exc:
+            try:
+                shutil.copy2(backup, path)     # 写失败回滚到备份
+            except OSError:
+                pass
+            raise RuntimeError(f"写入失败：{path.name}（{exc}），已回滚")
+        updated.append(str(path))
+    return {"updated": updated, "skipped": skipped}
 
 
 def shots_sidecar(transcript_path: str | Path) -> Path:
@@ -1011,6 +2186,93 @@ def load_shots_sidecar(transcript_path: str | Path) -> list:
         return []
 
 
+def _normalize_annotations(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        raise ValueError("annotations 必须是数组")
+    by_id = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("批注必须包含 id、offsetMs 和 text")
+        ident, offset, text = item.get("id"), item.get("offsetMs"), item.get("text")
+        if (not isinstance(ident, str) or not ident.strip()
+                or re.search(r"[\ud800-\udfff]", ident)
+                or type(offset) is not int or offset < 0
+                or not isinstance(text, str) or not text.strip()
+                or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", text)):
+            raise ValueError("批注需要有效的 id、非负整数毫秒 offsetMs 和可导出的原文 text")
+        by_id[ident] = {"id": ident, "offsetMs": offset, "text": text}
+    return sorted(by_id.values(), key=lambda item: item["offsetMs"])
+
+
+def _annotation_markdown(item: dict) -> str:
+    offset = item["offsetMs"]
+    sec, ms = divmod(offset, 1000)
+    ident = base64.urlsafe_b64encode(item["id"].encode("utf-8")).decode("ascii").rstrip("=")
+    text = item["text"]
+    fence = "~" * max(3, 1 + max(map(len, re.findall(r"~+", text)), default=0))
+    # Quote every physical line so legacy history parsers never see a timestamp at its start.
+    quoted = "> " + re.sub(r"\r\n|\r|\n", r"\g<0>> ", text)
+    return (f"**批注 · {_mmss(sec)}.{ms:03d}**\n\n"
+            f"> {fence}text lecture-annotation {offset} {ident}\n"
+            f"{quoted}\n> {fence}")
+
+
+def _annotations_in(markdown: str) -> list[dict]:
+    annotations = []
+    for block in ANNOTATION_BLOCK_RE.finditer(markdown):
+        ident = block["id"]
+        ident = base64.urlsafe_b64decode(ident + "=" * (-len(ident) % 4)).decode("utf-8")
+        annotations.append({"id": ident, "offsetMs": int(block["offset"]),
+                            "text": annotation_text(block)})
+    return _normalize_annotations(annotations)
+
+
+def _with_annotations(markdown: str, annotations: list[dict]) -> str:
+    if not annotations:
+        return markdown
+    blocks = "\n\n".join(map(_annotation_markdown, annotations))
+    return f"{markdown.rstrip()}\n\n## 我的批注\n\n{blocks}"
+
+
+def _notes_source(payload: dict) -> dict:
+    prepared = dict(payload, annotations=_normalize_annotations(payload.get("annotations", [])))
+    historical = payload.get("source")
+    source = _readable_transcript(historical)
+    if historical and source is None:
+        raise RuntimeError("无法读取历史转写稿")
+    explicit = payload.get("transcriptSource")
+    if explicit is not None:
+        linked = _require_source_transcript(explicit, _transcript_source_roots())
+        if source is not None and source != linked:
+            raise RuntimeError("历史转写稿与 transcriptSource 指向不同文件")
+    else:
+        linked = source
+    prepared["transcriptSource"] = linked
+    if source is None:
+        return prepared
+    markdown = source.read_bytes().decode("utf-8")
+    saved = _annotations_in(markdown)
+    if saved or not payload.get("segments"):
+        # Rebuild from the file, even if a history client parsed annotation lines into segments.
+        clean = ANNOTATION_BLOCK_RE.sub("", markdown)
+        head, marker, timeline = clean.partition("\n## 转写原文（带时间戳）")
+        timeline = timeline if marker else head
+        timeline = timeline.partition("\n## 纯文本（便于复制整理）\n")[0]
+        prepared["segments"] = [{"time": m[1], "text": m[2]} for m in re.finditer(
+            r"^\[(\d+:\d{2}(?::\d{2})?)\][ \t]+([^\r\n]+)", timeline, re.MULTILINE)]
+    if not payload.get("title"):
+        title = re.match(r"# ([^\r\n]+)", markdown)
+        if title:
+            prepared["title"] = title[1]
+    if not payload.get("duration"):
+        duration = re.search(r"^- 时长：([^\r\n]+)", markdown.split("\n## ", 1)[0], re.MULTILINE)
+        if duration:
+            prepared["duration"] = duration[1]
+    if "annotations" not in payload:
+        prepared["annotations"] = saved
+    return prepared
+
+
 def write_note_file(
     title: str,
     markdown: str,
@@ -1019,26 +2281,41 @@ def write_note_file(
     kind: str = "笔记",
     tags: tuple[str, ...] = ("待分类", "课堂笔记"),
     banner: str = "",
+    shots: list | None = None,
+    transcript: str | None = None,
+    annotations: list[dict] | None = None,
+    transcript_source: Path | None = None,
 ) -> tuple[Path, str]:
     """按知识库约定写文件：优先进 Obsidian 收件箱，失败退回本目录 sessions/"""
     stamp_date = time.strftime("%Y-%m-%d")
     stamp_time = time.strftime("%H:%M")
     tag_lines = "".join(f"  - {t}\n" for t in tags)
-    body = (
-        "---\n"
-        f"created: {stamp_date} {stamp_time}\n"
-        f"updated: {stamp_date} {stamp_time}\n"
-        "tags:\n"
-        f"{tag_lines}"
-        "source: 课堂实时转写\n"
-        f"kind: {kind}\n"
-        "status: 待整理\n"
-        "---\n\n"
-        f"# {title}\n\n"
-        f"{banner}"
-        f"{markdown.strip()}\n"
-    )
+    source_line = (f"transcript_source: {json.dumps(str(transcript_source), ensure_ascii=False)}\n"
+                   if transcript_source is not None else "")
     stem = f"{label}-{_safe_name(title) or '课堂记录'}-{stamp_date}-{stamp_time.replace(':', '')}"
+
+    def render(path: Path) -> None:
+        # 截图链接必须按最终落盘目录算：vault 里用 vault 相对路径，
+        # 没有 vault 时用 md 所在目录到 sessions/shots 的相对路径。
+        md = insert_shots(markdown, shots or [], md_dir=path.parent, kind=kind,
+                          transcript=transcript)
+        md = _with_annotations(md, annotations or [])
+        body = (
+            "---\n"
+            f"created: {stamp_date} {stamp_time}\n"
+            f"updated: {stamp_date} {stamp_time}\n"
+            "tags:\n"
+            f"{tag_lines}"
+            "source: 课堂实时转写\n"
+            f"{source_line}"
+            f"kind: {kind}\n"
+            "status: 待整理\n"
+            "---\n\n"
+            f"# {title}\n\n"
+            f"{banner}"
+            f"{md.strip()}\n"
+        )
+        _atomic_write_text(path, body)
 
     inbox = (cfg.get("obsidian_inbox") or "").strip()
     if inbox:
@@ -1053,16 +2330,7 @@ def write_note_file(
                 _archive_old_notes(cfg, label, title, path)
             except Exception as exc:              # 归档失败不能挡住写新文件
                 print(f"[warn] 归档旧笔记失败：{exc}", file=sys.stderr)
-            tmp = path.with_suffix(".md.part")
-            try:
-                tmp.write_text(body, encoding="utf-8")
-                os.replace(tmp, path)
-            finally:
-                if tmp.exists():
-                    try:
-                        tmp.unlink()
-                    except OSError:
-                        pass
+            render(path)
             return path, "obsidian"
         except OSError as exc:
             print(f"[warn] 写入 Obsidian 收件箱失败（{exc}），改存 sessions/", file=sys.stderr)
@@ -1070,16 +2338,7 @@ def write_note_file(
     SESSIONS.mkdir(parents=True, exist_ok=True)
     name = f"{time.strftime('%Y%m%d-%H%M%S')}-{_safe_name(title)[:40] or '课堂记录'}-{label}.md"
     path = SESSIONS / name
-    tmp = path.with_suffix(".md.part")
-    try:
-        tmp.write_text(body, encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    render(path)
     _purge_old_sessions(label, title, keep_name=name)
     return path, "sessions"
 
@@ -1163,6 +2422,43 @@ def _progress(job: str, **kw) -> None:
 
 LOG_PATH = LOGS / "server.log"
 
+# 日志轮转：按天或超过 2MB 切一份，最多保留 7 天。
+# 所有写日志操作都必须吞异常——日志坏了不能让请求跟着坏。
+LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_KEEP_DAYS = 7
+
+
+def _rotate_log(path: Path) -> None:
+    try:
+        if not path.is_file():
+            return
+        st = path.stat()
+        same_day = (time.strftime("%Y-%m-%d", time.localtime(st.st_mtime))
+                    == time.strftime("%Y-%m-%d"))
+        if st.st_size <= LOG_MAX_BYTES and same_day:
+            return
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(st.st_mtime))
+        path.replace(path.with_name(f"{path.name}.{stamp}"))
+        cutoff = time.time() - LOG_KEEP_DAYS * 86400
+        for old in path.parent.glob(path.name + ".*"):
+            try:
+                if old.is_file() and old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _append_log(path: Path, text: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_log(path)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+    except OSError:
+        pass
+
 
 def _log(msg: str) -> None:
     """写文件日志：pythonw 没有控制台，崩溃和看门狗决策只能落盘"""
@@ -1184,6 +2480,115 @@ def _log(msg: str) -> None:
 
 
 CLIENT_LOG = LOGS / "client.log"
+PROBLEM_LOG = LOGS / "problem.log"
+
+# 只暴露这三个日志；名字走白名单，别的名字（含 ../config.json）一律拒绝
+TAIL_LOGS = {
+    "server": LOG_PATH,
+    "client": CLIENT_LOG,
+    "problem": PROBLEM_LOG,
+}
+
+
+def _clean_log_text(value, limit: int = 200) -> str:
+    """日志只留一行：去掉控制字符、折叠空白、截断"""
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value or ""))
+    return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
+def _log_problem(method: str, route: str, code: int, elapsed_ms: int, summary: str) -> None:
+    """每个非 2xx 响应记一行：时间 路由 状态码 耗时ms 错误摘要"""
+    line = " ".join([
+        time.strftime("%Y-%m-%d %H:%M:%S"),
+        _clean_log_text(method, 8) or "-",
+        _clean_log_text(route, 120) or "-",
+        str(int(code)),
+        f"{int(elapsed_ms)}ms",
+        _clean_log_text(summary, 180) or "-",
+    ])
+    _append_log(PROBLEM_LOG, line)
+
+
+def _tail_lines(path: Path, n: int) -> list[str]:
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return []
+    return data.decode("utf-8", "replace").splitlines()[-max(1, n):]
+
+
+# ---------------------------------------------------------------- 系统唤醒
+# 只要页面在录音（显式心跳 POST /api/record?on=1），就一直持有
+# SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_CONTINUOUS)。
+# 录音中即使长时间静音、一个 /api/segment 请求都没有，也绝不释放；
+# 只有页面发 on=0，或心跳断了（页面崩了/被关了）才清掉 ES_CONTINUOUS。
+# 阈值可用环境变量注入，方便验证（生产默认：15 秒内有过心跳=保持，30 秒没心跳=释放）。
+# 注意：SetThreadExecutionState 的状态是「线程级」的，必须在同一个常驻线程里
+# 一直持有，所以这里起一个守护线程专门负责调用。
+WAKE_ACTIVE_SEC = float(os.environ.get("LT_RECORD_ACTIVE_SEC") or 15)
+WAKE_LOST_SEC = float(os.environ.get("LT_RECORD_LOST_SEC") or 30)
+WAKE_POLL_SEC = float(os.environ.get("LT_WAKE_POLL_SEC") or 0.5)
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+_RECORD = {"on": False, "last": 0.0, "thread": None}
+_WAKE_LOCK = threading.Lock()
+
+
+def _set_thread_execution_state(flags: int) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+    except Exception:
+        return False
+
+
+def _wake_loop() -> None:
+    held = False
+    while True:
+        try:
+            if os.name != "nt":
+                time.sleep(2.0)
+                continue
+            with _WAKE_LOCK:
+                on = _RECORD["on"]
+                last = _RECORD["last"]
+            now = time.time()
+            fresh = bool(last) and (now - last) <= WAKE_ACTIVE_SEC
+            lost = (not on) or (not last) or (now - last) > WAKE_LOST_SEC
+            if on and fresh and not held:
+                if _set_thread_execution_state(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED):
+                    held = True
+                    _log("[awake] 开始保持系统唤醒（录音中）")
+                else:
+                    time.sleep(5.0)       # 调不动就慢点重试，别把 CPU 打满
+                    continue
+            elif held and lost:
+                _set_thread_execution_state(_ES_CONTINUOUS)   # 清除 ES_CONTINUOUS
+                held = False
+                _log("[awake] 已释放")
+        except Exception:
+            pass
+        time.sleep(WAKE_POLL_SEC)
+
+
+def _start_wake_thread() -> None:
+    with _WAKE_LOCK:
+        if _RECORD["thread"] is not None:
+            return
+        thread = threading.Thread(target=_wake_loop, name="system-wake", daemon=True)
+        _RECORD["thread"] = thread
+    thread.start()
+
+
+def _record_state(on: bool) -> None:
+    """页面录音状态心跳：on=True 续期；on=False 立即标记为停止"""
+    with _WAKE_LOCK:
+        _RECORD["on"] = bool(on)
+        _RECORD["last"] = time.time()
+    if os.name == "nt" and _RECORD["thread"] is None:
+        _start_wake_thread()
 
 
 _SSL_CTX = ssl.create_default_context()
@@ -1329,35 +2734,40 @@ def _proxy_hint() -> str:
 
 
 def _log_client(payload: dict) -> None:
-    """浏览器端异常落盘，方便事后定位（不用再靠用户截图）"""
+    """浏览器端异常/事件落盘，方便事后定位（不用再靠用户截图）。
+
+    固定字段：时间、事件类型、mode、stored.length、inflight、serverDown、
+    recoverConcurrency、最近一次 ping 耗时；附带 message/ctx/stack。
+    不记录 KEY、请求体或页面内容。
+    """
     try:
-        LOGS.mkdir(parents=True, exist_ok=True)
-        if CLIENT_LOG.exists() and CLIENT_LOG.stat().st_size > 2 * 1024 * 1024:
-            CLIENT_LOG.replace(CLIENT_LOG.with_suffix(".log.1"))
         def clean(value, limit=120):
-            text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value or ""))
-            return text[:limit]
+            text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value if value is not None else ""))
+            return re.sub(r"\s+", " ", text).strip()[:limit]
 
         items = [
             time.strftime("%Y-%m-%d %H:%M:%S"),
-            clean(payload.get("kind") or "error", 20),
-            "view=" + clean(payload.get("view") or "-", 20),
-            "running=" + clean(payload.get("running"), 8),
-            "segments=" + clean(payload.get("segments"), 8),
+            "kind=" + clean(payload.get("kind") or "error", 24),
+            "mode=" + clean(payload.get("mode"), 12),
+            "stored=" + clean(payload.get("stored"), 8),
+            "inflight=" + clean(payload.get("inflight"), 8),
             "serverDown=" + clean(payload.get("serverDown"), 8),
+            "recoverConcurrency=" + clean(payload.get("recoverConcurrency"), 4),
+            "pingMs=" + clean(payload.get("pingMs"), 8),
+            "running=" + clean(payload.get("running"), 8),
+            "view=" + clean(payload.get("view") or "-", 20),
             "msg=" + clean(payload.get("message"), 300),
         ]
         ctx = payload.get("ctx")
         if ctx:
-            items.append("ctx=" + str(ctx)[:200].replace("\n", " "))
-        line = " | ".join(items)
+            items.append("ctx=" + clean(ctx, 200))
+        blob = " | ".join(items)
         stack = str(payload.get("stack") or "")
-        with open(CLIENT_LOG, "a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-            if stack:
-                for part in stack.splitlines()[:8]:
-                    fh.write("    " + part.strip()[:200] + "\n")
-    except OSError:
+        if stack:
+            for part in stack.splitlines()[:8]:
+                blob += "\n    " + clean(part, 200)
+        _append_log(CLIENT_LOG, blob)
+    except Exception:
         pass
 
 
@@ -1435,83 +2845,118 @@ def _notes_chat_full(cfg: dict, messages: list, max_tokens: int, rounds: int = 6
     return out
 
 
-# ---------------------------------------------------------------- 看门狗
-# 作用：进程还活着但出网通道坏了（10061/10054）时主动退出，让外层守护重启它
-WATCHDOG = {"fails": 0, "last_check": 0.0, "last_alive": 0.0, "restarts": 0}
-LAST_ACTIVITY = [time.time()]
+LIVE_FIX_PROMPT = """你是课堂实时字幕的校对员。下面这句是语音识别结果，请只做最小必要的校正。
+
+规则：
+1. 只改错别字、同音字、标点、断句和明显的口语词（嗯、啊、呃、那个、就是说）。
+2. 不改意思，不扩写，不补内容，不总结，不翻译，不润色改写。
+3. 只输出整理后的句子；不要解释、不要编号、不要加引号、不要输出多行。
+4. 如果没有什么可改的，原样输出。"""
 
 
-def _touch():
-    """记录最近一次有业务请求的时间；录音/生成期间不重启"""
-    LAST_ACTIVITY[0] = time.time()
+def _live_fix_redact(msg: str, key: str) -> str:
+    """日志和返回给前端的错误里绝不能出现 Key。"""
+    text = str(msg or "")
+    if key:
+        text = text.replace(key, "***")
+    return text
 
 
-def _probe_outbound() -> bool:
-    """Use the application's HTTPS/proxy route; HTTP errors still prove reachability."""
-    cfg = load_config()
-    url = os.environ.get("DICT_PROBE_TARGET") or cfg.get("notes_base_url") or "https://api.deepseek.com"
+def live_fix_correct(cfg: dict, text: str) -> str:
+    """实时字幕纠错：一次短请求（不重试），失败由前端保留原文。"""
+    key = (cfg.get("notes_api_key") or "").strip()
+    if not key:
+        raise RuntimeError("尚未配置 DeepSeek API Key：请在「设置 → 笔记整理」里填入。")
+    base = (cfg.get("notes_base_url") or "https://api.deepseek.com").rstrip("/")
+    url = base + "/chat/completions"
+    # 默认用不带推理的 deepseek-chat，不能回退到 notes_model：它可能是带推理的
+    # deepseek-flash，思考 token 会先吃掉预算，正文还没写就被 finish_reason=length 截断。
+    # 想用别的模型，在配置里显式写 live_fix_model。
+    model = str(cfg.get("live_fix_model") or "").strip() or "deepseek-chat"
+    # 实时纠错只要一句短文本；但推理模型也可能被显式配进来，思考+正文要留足余量。
+    # 普通模型用不完这个额度，不会因为额度大就变慢或更贵。
+    max_tokens = max(300, min(800, len(text) * 3 + 64))
+    body = json.dumps(
+        {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": LIVE_FIX_PROMPT},
+                {"role": "user", "content": text},
+            ],
+            "stream": False,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
     try:
-        req = urllib.request.Request(url, method="HEAD")
-        with api_request(req, timeout=6):
-            return True
-    except urllib.error.HTTPError:
-        return True
-    except (OSError, ValueError):
-        return False
+        # 实时字幕不能等：短超时、不重试；失败由前端保留原文
+        with api_request(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:200]
+        msg = _live_fix_redact(f"HTTP {exc.code}：{detail}", key)
+        print(f"[live-fix] 校正失败：{msg}", file=sys.stderr)
+        raise RuntimeError(msg) from None
+    except (urllib.error.URLError, ConnectionResetError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        msg = _live_fix_redact(f"连不上 DeepSeek：{reason}", key)
+        print(f"[live-fix] 校正失败：{msg}", file=sys.stderr)
+        raise RuntimeError(msg) from None
+    except json.JSONDecodeError:
+        raise RuntimeError("DeepSeek 返回的不是合法 JSON。") from None
+
+    try:
+        choice = data["choices"][0]
+        content = str(choice["message"]["content"] or "")
+        finish = choice.get("finish_reason") or ""
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("DeepSeek 返回结构异常。") from None
+    if finish == "length":
+        raise RuntimeError("纠错结果被截断。")
+    out = content.strip()
+    out = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", out)
+    out = re.sub(r"\s*```$", "", out).strip()
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise RuntimeError("纠错结果不是一句话。")
+    out = lines[0]
+    if len(out) >= 2 and out[0] + out[-1] in ("“”", "‘’", "「」", "『』", '""', "''"):
+        out = out[1:-1].strip()
+    if not out:
+        raise RuntimeError("纠错结果为空。")
+    # 防扩写：明显变长就不替换，宁可显示 ASR 原文
+    if len(out) > max(64, len(text) * 2 + 8):
+        raise RuntimeError("纠错结果疑似扩写。")
+    return out
 
 
-def _watchdog_tick() -> bool:
-    """跑一次探针。返回 True 表示应当退出重启。独立成函数便于测试"""
-    interval_threshold = int(os.environ.get("DICT_PROBE_FAILS", "3"))
-    WATCHDOG["last_check"] = time.time()
-    if not _probe_outbound():
-        WATCHDOG["fails"] += 1
-        _log(f"[watchdog] 出网探测失败，连续 {WATCHDOG['fails']} 次")
-    else:
-        if WATCHDOG["fails"]:
-            _log(f"[watchdog] 出网恢复（之前连续失败 {WATCHDOG['fails']} 次）")
-        WATCHDOG["fails"] = 0
-        WATCHDOG["last_alive"] = time.time()
-
-    if WATCHDOG["fails"] < interval_threshold:
-        return False
-
-    # Remote network failures do not mean this HTTP server is broken. In
-    # particular the debug launcher has no supervisor to bring it back.
-    if os.environ.get("DICT_SUPERVISED") != "1":
-        return False
-    with NOTES_LOCK:
-        busy = ACTIVE_NOTES or any(t["stage"] not in ("done", "error")
-                                  for t in NOTES_TASKS.values()) or any(
-            v.get("stage") not in ("done", "error", "unknown")
-            for v in NOTES_PROGRESS.values())
-    if busy:
-        return False
-    idle_for = time.time() - LAST_ACTIVITY[0]
-    if idle_for < 90:
-        return False
-
-    _log(f"[watchdog] 出网连续失败 {WATCHDOG['fails']} 次（空闲 {idle_for:.0f}s），主动退出等待守护重启")
-    return True
+_CHAPTER_TIME_RE = re.compile(
+    r"^\s*\[\[(\d{1,3}:\d{2}(?::\d{2})?)\]\]\s*##\s*(.+?)\s*$"
+)
 
 
-def _watchdog_loop():
-    interval = float(os.environ.get("DICT_PROBE_SECONDS", "45"))
-    while True:
-        time.sleep(interval)
-        try:
-            if _watchdog_tick():
-                os._exit(9)          # 交给外层守护进程拉起
-        except Exception as exc:      # 看门狗自己不能崩
-            _log(f"[watchdog] 检查异常：{exc}")
+def _keep_chapter_times(raw: str) -> str:
+    """长课分段整理：行首 `[[05:12]] ## 标题` 改成 `## 标题 [05:12]`。
 
-
-def start_watchdog():
-    if not load_config().get("watchdog_restart", False) or os.environ.get("DICT_SUPERVISED") != "1":
-        print("[watchdog] 自动重启未启用（需要显式配置且存在外部守护进程）")
-        return
-    threading.Thread(target=_watchdog_loop, name="watchdog", daemon=True).start()
-    print("[watchdog] 已启动：每 45 秒探一次出网，连续 3 次失败且空闲时自动重启")
+    时间留在标题里，截图才有锚点；正文其它位置的 `[[t]]` 仍然删掉。
+    """
+    out = []
+    for line in str(raw or "").split("\n"):
+        m = _CHAPTER_TIME_RE.match(line)
+        if m:
+            out.append(f"## {m.group(2).strip()} [{m.group(1)}]")
+        else:
+            out.append(_TIME_MARK_RE.sub("", line))
+    return "\n".join(out)
 
 
 def generate_notes(payload: dict) -> dict:
@@ -1523,7 +2968,6 @@ def generate_notes(payload: dict) -> dict:
     finally:
         with NOTES_LOCK:
             ACTIVE_NOTES -= 1
-        _touch()
 
 
 def _generate_notes(payload: dict) -> dict:
@@ -1534,6 +2978,8 @@ def _generate_notes(payload: dict) -> dict:
         _progress(job, stage="error", text="没配 DeepSeek KEY")
         raise RuntimeError("尚未配置 DeepSeek API Key：请在「设置 → 笔记生成」里填入。")
 
+    payload = _notes_source(payload)
+    annotations = payload["annotations"]
     segments = [s for s in (payload.get("segments") or []) if str(s.get("text", "")).strip()]
     if not segments:
         _progress(job, stage="error", text="没有可用的转写内容")
@@ -1559,7 +3005,6 @@ def _generate_notes(payload: dict) -> dict:
     total_chars = len(transcript)
     print(f"[notes] 转写稿 {len(segments)} 段 / {total_chars} 字")
     _progress(job, stage="start", done=0, total=1, text="正在准备")
-    _touch()
 
     try:
         # 长课：分段整理讲稿，笔记用整理后的讲稿生成（上下文更省、去噪更好）
@@ -1568,6 +3013,9 @@ def _generate_notes(payload: dict) -> dict:
             chapters = []            # [(时间, 标题)]，从 [[05:12]] 标记里抽出来
             chunk_size = int(cfg.get("notes_chunk_chars") or 14000)
             chunks, buf, used = [], [], 0
+            # 分块里存的是已排好版的字符串行，不是 segment dict；发言人信息要
+            # 从原始 segments 判断，不能对 chunk 里的字符串调 .get()。
+            has_spk = any(bool(seg.get("spk")) for seg in segments)
             spk_prev = 0
             for seg in segments:
                 line, spk_prev = _seg_line(seg, spk_prev)
@@ -1593,14 +3041,14 @@ def _generate_notes(payload: dict) -> dict:
                         "只输出整理后的正文，不要写「第一部分」之类的前后缀，不要总结。"
                         + ("行首带「发言人X：」的地方是发言人切换，整理时保留这些前缀，"
                            "不同发言人的话不要合并；没标的地方是同一人继续说，不要自己补。\n"
-                           if any(x.get("spk") for x in chunk) else "")
+                           if has_spk else "")
                     )},
                     {"role": "user", "content": "\n".join(chunk)},
                 ]
                 raw = _notes_chat_full(cfg, part_msgs, max_tokens).strip()
                 for m in re.finditer(r"\[\[(\d{1,3}:\d{2}(?::\d{2})?)\]\]\s*##\s*([^\n]+)", raw):
                     chapters.append((m.group(1), m.group(2).strip()))
-                article_parts.append(re.sub(r"\[\[\d{1,3}:\d{2}(?::\d{2})?\]\]\s*", "", raw))
+                article_parts.append(_keep_chapter_times(raw))
                 _progress(job, stage="article", done=idx + 1, total=len(chunks),
                           text=f"整理讲稿 {idx + 1}/{len(chunks)}")
 
@@ -1640,12 +3088,8 @@ def _generate_notes(payload: dict) -> dict:
             if not notes:
                 article, notes = "", article
 
-        # 先把截图插好，再落盘——避免原文写两遍（第二遍会把刚写的文件归档一次）
+        # 截图不再在写盘前硬插：链接要按最终落盘目录算（vault / sessions 回退）
         shots = payload.get("shots") or []
-        if shots:
-            notes = insert_shots(notes, shots)
-            if article.strip():
-                article = insert_shots(article, shots)
 
         _progress(job, stage="save", done=0, total=1, text="写入知识库")
         article_path, where = "", ""
@@ -1653,11 +3097,21 @@ def _generate_notes(payload: dict) -> dict:
             p, where_one = write_note_file(
                 title, article, cfg,
                 label="课堂原文", kind="原文", tags=("待分类", "课堂原文", "讲稿"),
+                shots=shots, transcript=transcript, annotations=annotations,
+                transcript_source=payload["transcriptSource"],
             )
             article_path, where = str(p), where_one
+            article = insert_shots(article, shots, md_dir=Path(article_path).parent,
+                                   kind="原文", transcript=transcript)
+            article = _with_annotations(article, annotations)
 
         banner = f"> 对应原文：[[{Path(article_path).stem}]]\n\n" if article_path else ""
-        p_notes, where_two = write_note_file(title, notes, cfg, banner=banner)
+        p_notes, where_two = write_note_file(title, notes, cfg, banner=banner, shots=shots,
+                                            annotations=annotations,
+                                            transcript_source=payload["transcriptSource"])
+        # 笔记保持原有行为（按章节时间挂图/文末附录），不用讲稿正文做内容定位
+        notes = insert_shots(notes, shots, md_dir=Path(p_notes).parent)
+        notes = _with_annotations(notes, annotations)
         _progress(job, stage="done", done=1, total=1, text="完成")
         return {
             "article": article,
@@ -1672,11 +3126,18 @@ def _generate_notes(payload: dict) -> dict:
         raise
 
 
+_AUDIO_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+def _audio_lock(path: Path):
+    return _AUDIO_LOCKS[hash(path) % len(_AUDIO_LOCKS)]
+
+
 def save_segment(session_id: str, seq: int, wav: bytes) -> str:
-    d = AUDIO_DIR / _safe_name(session_id)
-    d.mkdir(parents=True, exist_ok=True)
-    p = d / f"{int(seq):05d}.wav"
-    p.write_bytes(wav)
+    p = AUDIO_DIR / _safe_name(session_id) / f"{int(seq):05d}.wav"
+    with _audio_lock(p):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(wav)
     return str(p)
 
 
@@ -1687,42 +3148,126 @@ def list_segments(session_id: str) -> list[int]:
     return sorted(int(p.stem) for p in d.glob("*.wav") if p.stem.isdigit())
 
 
+def list_orphan_audio(session_id: str) -> dict:
+    """列出某会话仍可找回的 wav，包括已识别但尚未确认存稿的片段。
+
+    offsetSec 用「文件 mtime − 会话开始时间」算：会话 id 形如 S<epoch_ms>，
+    这样召回后的时间轴和原课对得上。坏文件/非数字名直接跳过。
+    """
+    sid = str(session_id or "").strip()
+    if not sid.startswith("S") or not sid[1:].isdigit():
+        raise ValueError("会话号不合法（应形如 S1793510419765）")
+    start_ms = int(sid[1:])
+    d = AUDIO_DIR / _safe_name(sid)
+    files = []
+    if d.is_dir():
+        for p in d.glob("*.wav"):
+            if not p.stem.isdigit():
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_size <= 0:
+                continue
+            offset = max(0, int(round(st.st_mtime - start_ms / 1000.0)))
+            files.append({
+                "seq": int(p.stem),
+                "size": int(st.st_size),
+                "mtime": round(float(st.st_mtime), 3),
+                "offsetSec": offset,
+            })
+    files.sort(key=lambda x: x["seq"])
+    return {"session": sid, "startMs": start_ms, "files": files}
+
+
+def _audio_result(wav: Path) -> dict:
+    try:
+        result = json.loads(wav.with_suffix(".asr.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    if not isinstance(result, dict) or not isinstance(result.get("texts"), dict):
+        return {}
+    return result
+
+
 def transcribe_saved(session_id: str, seq: int, language: str) -> str:
     p = AUDIO_DIR / _safe_name(session_id) / f"{int(seq):05d}.wav"
-    if not p.exists():
-        raise RuntimeError(f"找不到这段音频：{p.name}")
-    text = transcribe(p.read_bytes(), language)
-    # 默认转成功就删音频；用户勾了「保留录音」才留着
-    if not load_config().get("keep_audio"):
-        p.unlink(missing_ok=True)
-        _drop_empty_dir(p.parent)
-    return text
+    lang_key = str(language)
+    with _audio_lock(p):
+        result = _audio_result(p)
+        texts = result.get("texts", {})
+        try:
+            wav = p.read_bytes()
+        except FileNotFoundError:
+            if isinstance(texts.get(lang_key), str):
+                return texts[lang_key]
+            raise RuntimeError(f"找不到这段音频：{p.name}") from None
+        checksum = hashlib.sha256(wav).hexdigest()
+        if result.get("sha256") != checksum:
+            texts = {}
+        if isinstance(texts.get(lang_key), str):
+            return texts[lang_key]
+        text = transcribe(wav, language)
+        texts[lang_key] = text
+        _atomic_write_text(p.with_suffix(".asr.json"), json.dumps(
+            {"sha256": checksum, "texts": texts}, ensure_ascii=False,
+        ))
+        return text
 
 
-def _drop_empty_dir(d: Path) -> None:
-    try:
-        if d.is_dir() and not any(d.iterdir()):
-            d.rmdir()
-    except OSError:
-        pass
+def _cleanup_saved_audio(payload: dict) -> None:
+    """只清理成功存稿中能确认归属的补识别音频，保留结果供重试。"""
+    sid = str(payload.get("session") or payload.get("sessionId") or "").strip()
+    if not sid or sid != _safe_name(sid) or sid.endswith("."):
+        return
+    if payload.get("draft") or payload.get("temporary"):
+        return
+    directory = AUDIO_DIR / sid
+    if not directory.is_dir() or load_config().get("keep_audio"):
+        return
+    saved_texts = {}
+    for segment in payload.get("segments") or []:
+        seq = str(segment.get("seq", ""))
+        if not seq.isascii() or not seq.isdecimal() or len(seq) > 16:
+            continue
+        seq = int(seq)
+        # 草稿和同一请求中重复的序号都无法可靠确认片段归属。
+        text = segment.get("text")
+        if seq in saved_texts or segment.get("fromDraft") or not isinstance(text, str):
+            saved_texts[seq] = ""
+        else:
+            saved_texts[seq] = text.strip()
+    for seq, text in saved_texts.items():
+        if not text:
+            continue
+        p = directory / f"{seq:05d}.wav"
+        with _audio_lock(p):
+            try:
+                result = _audio_result(p)
+                if not any(isinstance(t, str) and t.strip() == text
+                           for t in result.get("texts", {}).values()):
+                    continue
+                if hashlib.sha256(p.read_bytes()).hexdigest() == result.get("sha256"):
+                    p.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                LOG.warning("已保存转写稿，清理音频失败 %s: %s", p, exc)
 
 
-def sweep_audio(max_age_days: int = 3) -> int:
-    """清理没转成功的历史音频（默认 3 天前的），避免越积越多"""
+def sweep_audio() -> int:
+    """启动时只移除空目录。音频年龄无法证明片段已写入转写稿。"""
     if not AUDIO_DIR.is_dir():
         return 0
-    cutoff = time.time() - max_age_days * 86400
     removed = 0
-    for p in AUDIO_DIR.rglob("*.wav"):
-        try:
-            if p.stat().st_mtime < cutoff:
-                p.unlink()
-                removed += 1
-        except OSError:
-            pass
     for d in AUDIO_DIR.iterdir():
         if d.is_dir():
-            _drop_empty_dir(d)
+            try:
+                d.rmdir()
+                removed += 1
+            except OSError:
+                pass
     return removed
 
 
@@ -1924,11 +3469,52 @@ def _probe(base_url: str, key: str, timeout: int = 8) -> dict:
         return {"ok": False, "msg": f"异常：{exc}", "definitive": False}
 
 
+_HEALTH_CACHE: dict = {}
+_HEALTH_LOCK = threading.Lock()
+HEALTH_TTL = 30.0            # 外网探测统一缓存 30 秒，避免页面轮询把接口打爆
+
+
+def _probe_cached(kind: str, base_url: str, key: str, timeout: int = 8) -> dict:
+    """云端探测结果按 kind 缓存；本地识别不联网，不走这里。"""
+    now = time.time()
+    with _HEALTH_LOCK:
+        item = _HEALTH_CACHE.get(kind)
+        if item and item["url"] == base_url and item["key"] == key \
+                and now - item["at"] < HEALTH_TTL:
+            return item["res"]
+    res = _probe(base_url, key, timeout)
+    with _HEALTH_LOCK:
+        _HEALTH_CACHE[kind] = {"url": base_url, "key": key, "at": now, "res": res}
+    return res
+
+
+def _asr_health(cfg: dict) -> dict:
+    """识别这一项的探活：本地模式看模型状态（不联网），云端模式才去探接口。"""
+    mode = asr_mode(cfg)
+    if mode in LOCAL_PIPELINE_MODES:
+        st = _local_asr_status()
+        item = {"ok": bool(st.get("ok")), "mode": mode, "msg": st.get("msg", ""),
+                "state": st.get("state", "")}
+        # 模型缺失 / 加载失败是「确定坏」，页面据此提示；未加载只是还没用到
+        item["definitive"] = st.get("state") in ("missing", "error")
+        if mode == "youdao":
+            # 实时字幕是额外的一条链路：正式稿照样在本地跑，这里只多告诉页面 key 填没填
+            item["yd_ready"] = _yd_ready(cfg)
+        if mode == "stream":
+            # 流式模型只影响实时字幕；正式稿看的是 SenseVoice（上面的 ok/state）
+            item["stream_model"] = _stream_model_status()
+        return item
+    res = dict(_probe_cached("asr", cfg.get("base_url", ""), cfg.get("api_key", "")))
+    res["mode"] = "cloud"
+    return res
+
+
 def health() -> dict:
+    """asr 本地模式不联网、不缓存；notes 探测仍是外网慢接口，照旧缓存 30 秒。"""
     cfg = load_config()
     return {
-        "asr": _probe(cfg.get("base_url", ""), cfg.get("api_key", "")),
-        "notes": _probe(cfg.get("notes_base_url", ""), cfg.get("notes_api_key", "")),
+        "asr": _asr_health(cfg),
+        "notes": _probe_cached("notes", cfg.get("notes_base_url", ""), cfg.get("notes_api_key", "")),
     }
 
 
@@ -2009,6 +3595,187 @@ def list_history(limit: int = 300) -> list[dict]:
             best[key] = it
     merged = sorted(best.values(), key=lambda x: x["mtime"], reverse=True)
     return merged[:limit]
+
+
+
+class TranscriptSourceError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def _transcript_source_roots() -> tuple[Path, ...]:
+    roots = [SESSIONS.resolve()]
+    vault = _vault_root()
+    if vault:
+        roots.append(vault.resolve())
+    return tuple(roots)
+
+
+def _source_markdown_path(path: Path, roots: tuple[Path, ...]) -> Path:
+    if (not path.is_absolute() or path.suffix.lower() != ".md"
+            or any(":" in part for part in path.parts[1:])):
+        raise TranscriptSourceError(400, "需要会话目录或知识库内的 Markdown 文件路径")
+    if not any(Path(os.path.abspath(path)).is_relative_to(root) for root in roots):
+        raise TranscriptSourceError(400, "文件路径不在会话目录或知识库内")
+    try:
+        resolved = path.resolve()
+    except (ValueError, RuntimeError):
+        raise TranscriptSourceError(400, "无法解析 Markdown 文件路径") from None
+    if resolved.suffix.lower() != ".md" or not any(resolved.is_relative_to(root) for root in roots):
+        raise TranscriptSourceError(400, "文件路径不在允许的 Markdown 范围内")
+    if not resolved.is_file():
+        raise TranscriptSourceError(404, "找不到指定的 Markdown 文件")
+    return resolved
+
+
+def _source_document(path: Path) -> tuple[str, str]:
+    markdown = path.read_text(encoding="utf-8-sig")
+    frontmatter = ""
+    if markdown.startswith("---\n"):
+        frontmatter, end, body = markdown[4:].partition("\n---\n")
+        if end:
+            return frontmatter, body
+    return frontmatter, markdown
+
+
+def _is_source_transcript(path: Path, frontmatter: str, body: str) -> bool:
+    # 兼容仅以日期时间开头、没有章节标记的旧稿。
+    return not frontmatter and (
+        "\n## 转写原文（带时间戳）\n" in body
+        or (re.match(r"^\d{8}-\d{6}-", path.stem) is not None
+            and not path.stem.endswith(("-课堂笔记", "-课堂原文", "-讲稿"))
+            and re.search(r"^\[\d+:\d{2}(?::\d{2})?\][ \t]+\S", body, re.MULTILINE) is not None)
+    )
+
+
+def _require_source_transcript(raw, roots: tuple[Path, ...]) -> Path:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise TranscriptSourceError(400, "需要有效的转写稿路径")
+    path = _source_markdown_path(Path(raw), roots)
+    if not _is_source_transcript(path, *_source_document(path)):
+        raise TranscriptSourceError(400, "指定的文件不是可识别的转写稿")
+    return path
+
+
+def _source_candidates(roots: tuple[Path, ...], matches):
+    """查找时保留同名候选，避免历史列表按最近修改时间去重。"""
+    def on_error(exc):
+        raise exc
+
+    seen = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for folder, dirs, files in os.walk(root, onerror=on_error):
+            parent = Path(folder)
+            dirs[:] = [name for name in dirs if (parent / name).resolve() == parent / name]
+            for name in files:
+                candidate = parent / name
+                if candidate.suffix.lower() != ".md" or not matches(candidate):
+                    continue
+                try:
+                    path = _source_markdown_path(candidate, roots)
+                except TranscriptSourceError as exc:
+                    if exc.status == 400:  # 跳过范围外的文件链接
+                        continue
+                    raise
+                if path not in seen:
+                    seen.add(path)
+                    yield path
+
+
+def _unique_source(paths, missing: str) -> Path:
+    candidates = iter(paths)
+    first = next(candidates, None)
+    if first is None:
+        raise TranscriptSourceError(404, missing)
+    if next(candidates, None) is not None:
+        raise TranscriptSourceError(409, "存在多份匹配文件，无法确定本节转写稿")
+    return first
+
+
+def _source_link(value: str, doc: Path, roots: tuple[Path, ...]) -> Path:
+    wiki = re.fullmatch(r"\[\[([^\]\n]+)\]\]", value)
+    if wiki:
+        ref = re.split(r"[|#]", wiki[1], maxsplit=1)[0].strip()
+        if not ref:
+            raise TranscriptSourceError(400, "转写关联链接缺少目标文件")
+        path = Path(ref if ref.lower().endswith(".md") else ref + ".md")
+        if not path.anchor and len(path.parts) == 1:
+            return _unique_source(
+                _source_candidates(roots, lambda p: p.name.casefold() == path.name.casefold()),
+                "找不到显式链接指向的文件",
+            )
+        return _source_markdown_path(doc.parent / path, roots)
+
+    markdown = re.fullmatch(r"\[[^\]]+\]\((.+)\)", value)
+    if not markdown:
+        raise TranscriptSourceError(400, "无法识别转写关联链接")
+    ref = urllib.parse.unquote(markdown[1].strip().removeprefix("<").removesuffix(">"))
+    return _source_markdown_path(doc.parent / Path(ref), roots)
+
+
+def _source_recording_key(header: str) -> tuple[str, str] | None:
+    title = re.search(r"^# ([^\n]+)", header, re.MULTILINE)
+    times = re.findall(r"^- 时间：([^\n]+)", header, re.MULTILINE)
+    if title and len(times) == 1 and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", times[0].strip()):
+        return title[1].strip(), times[0].strip()
+    return None
+
+
+def _document_transcript_source(doc: Path, roots: tuple[Path, ...],
+                                follow_article: bool = True) -> Path | None:
+    frontmatter, body = _source_document(doc)
+    if _is_source_transcript(doc, frontmatter, body):
+        return doc
+    saved = re.findall(r"^transcript_source:[ \t]*(.*)$", frontmatter, re.MULTILINE)
+    if saved:
+        try:
+            source = json.loads(saved[0]) if len(saved) == 1 else None
+        except ValueError:
+            raise TranscriptSourceError(400, "保存的转写稿来源格式无效") from None
+        return _require_source_transcript(source, roots)
+
+    header = body.partition("\n## ")[0]
+    direct = re.findall(r"^> 对应转写稿[：:][ \t]*(.*)$", header, re.MULTILINE)
+    article = re.findall(r"^> 对应原文[：:][ \t]*(.*)$", header, re.MULTILINE)
+    if len(direct) > 1 or (not direct and len(article) > 1):
+        raise TranscriptSourceError(409, "文档记录了多条转写关联")
+    if direct:
+        path = _source_link(direct[0].strip(), doc, roots)
+        return _require_source_transcript(str(path), roots)
+    if article and follow_article:
+        linked = _source_link(article[0].strip(), doc, roots)
+        source = _document_transcript_source(linked, roots, follow_article=False)
+        if source is not None:
+            return source
+
+    key = _source_recording_key(header)
+    if key is None:
+        return None
+
+    def same_recording():
+        for candidate in _source_candidates(roots, lambda p: (
+            "转写稿" in p.stem or bool(re.match(r"^\d{8}-\d{6}-", p.stem))
+        )):
+            meta, text = _source_document(candidate)
+            if (_is_source_transcript(candidate, meta, text)
+                    and _source_recording_key(text.partition("\n## ")[0]) == key):
+                yield candidate
+
+    return _unique_source(same_recording(), "找不到课程标题和原始转写时间均吻合的转写稿")
+
+
+def transcript_source(raw: str) -> Path:
+    if not raw.strip() or "\x00" in raw:
+        raise TranscriptSourceError(400, "缺少有效的文档路径")
+    roots = _transcript_source_roots()
+    doc = _source_markdown_path(Path(raw), roots)
+    source = _document_transcript_source(doc, roots)
+    if source is None:
+        raise TranscriptSourceError(404, "没有足够的关联信息，无法确定本节转写稿")
+    return source
 
 
 def read_doc(path_str: str) -> str:
@@ -2202,13 +3969,128 @@ def _seg_line(seg: dict, prev_spk=0) -> tuple[str, int]:
     return f"[{seg.get('time', '--:--')}] {text}", prev_spk
 
 
+# sessionId → 这一节的转写稿路径。续录/重存都写回同一份，不再生成第二份同内容文件。
+SESSION_INDEX_FILE = SESSIONS / ".session-index.json"
+_SESSION_INDEX_LOCK = threading.Lock()
+
+
+def _load_session_index() -> dict:
+    try:
+        data = json.loads(SESSION_INDEX_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_session_index(data: dict) -> None:
+    try:
+        SESSIONS.mkdir(parents=True, exist_ok=True)
+        # 只留最近 500 节，免得索引无限长
+        items = sorted(
+            ((k, v) for k, v in data.items() if isinstance(v, dict)),
+            key=lambda kv: float(kv[1].get("at") or 0),
+        )[-500:]
+        tmp = SESSION_INDEX_FILE.with_suffix(".json.part")
+        tmp.write_text(json.dumps(dict(items), ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, SESSION_INDEX_FILE)
+    except OSError:
+        pass
+
+
+def _transcript_heading(path: Path) -> dict:
+    """读转写稿头部（片段数/时长/时间）；读不到就当空"""
+    info = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for _ in range(12):
+                line = fh.readline()
+                if not line:
+                    break
+                m = re.match(r"^- (片段数|时长|时间)：\s*(.+?)\s*$", line)
+                if m:
+                    info[m.group(1)] = m.group(2)
+                elif line.startswith("## "):
+                    break
+    except OSError:
+        return {}
+    return info
+
+
+def _session_markdown(raw) -> Path | None:
+    """只读取 sessions 目录内已有的 Markdown 文件。"""
+    if not raw:
+        return None
+    try:
+        p = Path(str(raw)).resolve()
+        p.relative_to(SESSIONS.resolve())
+    except (OSError, ValueError):
+        return None
+    if p.suffix.lower() != ".md" or not p.is_file():
+        return None
+    return p
+
+
+def _existing_transcript(raw) -> Path | None:
+    """续录覆盖只认文件名明确含「转写稿」的会话文件。"""
+    path = _session_markdown(raw)
+    return path if path is not None and "转写稿" in path.name else None
+
+
+def _readable_transcript(raw) -> Path | None:
+    """历史重整兼容旧版以日期时间开头的本地转写稿名。"""
+    path = _session_markdown(raw)
+    if path is not None and ("转写稿" in path.name or _kind_of(path.stem) == "转写稿"):
+        return path
+    return None
+
+
+def _pick_transcript_path(payload: dict, sid: str, stamp: str, safe: str) -> tuple[Path, bool]:
+    """决定这次写哪份转写稿。返回 (路径, 是否沿用旧文件)。
+
+    优先级：前端报的 basePath（同一 session 的已知稿子）→ 服务端 session 索引。
+    只有确实没有旧文件时才新建；续录新建时文件名带「续录」，能一眼区分。
+    """
+    segments = payload.get("segments") or []
+    known = (_load_session_index().get(sid) or {}) if sid else {}
+    reuse = None
+    for cand in (payload.get("basePath"), known.get("path") if isinstance(known, dict) else known):
+        reuse = _existing_transcript(cand)
+        if reuse:
+            break
+    if reuse is not None:
+        # 安全阀：这次的内容比原文件还少，绝不能覆盖（清屏后误存会把旧稿弄丢），另写续录
+        try:
+            old_n = int(str(_transcript_heading(reuse).get("片段数") or "0"))
+        except ValueError:
+            old_n = 0
+        if not old_n or len(segments) >= old_n:
+            return reuse, True
+    tail = "-续录-转写稿.md" if payload.get("resume") else "-转写稿.md"
+    path = SESSIONS / f"{stamp}-{safe[:36]}{tail}"
+    n = 2
+    while path.exists():        # 同一秒、同标题不能覆盖另一份稿子
+        path = SESSIONS / f"{stamp}-{safe[:36]}-{n}{tail}"
+        n += 1
+    return path, False
+
+
 def save_session(payload: dict) -> str:
+    # Path selection, atomic replacement and index update form one save operation.
+    with _SESSION_INDEX_LOCK:
+        return _save_session(payload)
+
+
+def _save_session(payload: dict) -> str:
+    annotations = _normalize_annotations(payload.get("annotations", []))
     SESSIONS.mkdir(parents=True, exist_ok=True)
     title = (payload.get("title") or "课堂记录").strip()
+    sid = str(payload.get("session") or payload.get("sessionId") or "").strip()
     segments = payload.get("segments") or []
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safe = "".join(c for c in title if c not in '\\/:*?"<>|').strip() or "课堂记录"
-    path = SESSIONS / f"{stamp}-{safe[:36]}-转写稿.md"
+    path, reused = _pick_transcript_path(payload, sid, stamp, safe)
+    if reused and "annotations" not in payload:
+        annotations = _annotations_in(path.read_bytes().decode("utf-8"))
 
     lines = [
         f"# {title}",
@@ -2221,12 +4103,21 @@ def save_session(payload: dict) -> str:
         "",
     ]
     prev = 0
+    pending = iter(annotations)
+    annotation = next(pending, None)
     for seg in segments:
+        sec = _clock_sec(seg.get("time"))
+        while annotation is not None and sec is not None and annotation["offsetMs"] <= sec * 1000:
+            lines.extend(("", _annotation_markdown(annotation), ""))
+            annotation = next(pending, None)
         line, prev = _seg_line(seg, prev)
         lines.append(line)
         tr = str(seg.get("tr", "")).strip()
         if tr:
             lines.append(f"    ↳ {tr}")
+    if annotation is not None:
+        for item in (annotation, *pending):
+            lines.extend(("", _annotation_markdown(item), ""))
     lines += ["", "## 纯文本（便于复制整理）", "", ""]
     plain_bits = []
     prev = 0
@@ -2240,11 +4131,23 @@ def save_session(payload: dict) -> str:
         else:
             plain_bits.append(text)
     lines.append("".join(plain_bits))
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    try:
-        record_stats(payload)
-    except Exception:
-        pass
+    shots = payload.get("shots") or []
+    if shots:
+        lines = insert_shots_after_lines(lines, shots, md_dir=path.parent)
+    _atomic_write_text(path, "\n".join(lines) + "\n")
+    if not reused:              # 续录重存同一份稿子不重复累计当天统计
+        try:
+            record_stats(payload)
+        except Exception:
+            pass
+    if sid:
+        try:
+            index = _load_session_index()
+            index[sid] = {"path": str(path), "at": time.time(), "title": title}
+            _save_session_index(index)
+        except Exception:
+            pass
+    clear_speakers(sid)      # 这一节已经落盘：声纹和聚类缓存没用了
     return str(path)
 
 
@@ -2291,65 +4194,22 @@ def _is_loopback(addr: str) -> bool:
     return addr.startswith("127.")
 
 
-# ---------------- 生命周期：打开即起、关窗即停 ----------------
-# 用户定下的方案：双击启动 = 起服务；关掉窗口 / 页面点「停止服务」= 全部停掉，
-# 不残留、不需要额外步骤。服务退出前写 logs/stop.flag（守护进程靠它判断
-# 「这次是用户要停，别再拉起」），然后自己 os._exit；flag 由启动脚本清理。
-#
-# 注意「关窗即停」这条路默认是关的（AUTOSTOP=False）。pagehide 会在窗口被遮挡、
-# 最小化、切虚拟桌面、reload 时误报，曾经把正在录课的服务杀掉。要开必须同时过
-# 「hidden 门 + 活跃工作门 + 心跳门」，且宽限 45 秒——见 begin_client_closed_grace。
-# 手动点「停止服务」(/api/shutdown) 不受这些门限制，立即退出。
+# ---------------- 生命周期：手动停止 + 关窗延迟停止 ----------------
+# 两条退出路径最后都走 _begin_exit：写 logs/stop.flag → 等后台整理（最多 120 秒）
+# → flush → 退出。启动脚本负责清掉上次的 stop.flag。
+# 页面点「停止服务」/「停止服务.bat」→ POST /api/shutdown：立即提交。
+# 页面关窗 → POST /api/client-closed：先挂 1.5 秒内存倒计时，期间只有 GET /
+# （刷新/重开页面）能撤销；/api/* 不算，避免守护的 /api/ping 把关窗退出永久抵消。
 PROCESS_STARTED = time.time()
 STOP_FLAG = LOGS / "stop.flag"
 _LIFE_LOCK = threading.Lock()
 _LIFE = {
-    "grace_deadline": 0.0,      # 0 表示当前没有挂起的「关窗宽限」
-    "close_notified_at": 0.0,
     "exiting": False,
     "exit_reason": "",
 }
-# 下面几个只给自测调小用；正常运行时就是 45 / 0.5 / 120
-CLOSE_GRACE_SECONDS = float(os.environ.get("LT_CLOSE_GRACE_SECONDS") or 45)
+# 下面两个只给自测调小用；正常运行时就是 0.5 / 120
 SHUTDOWN_DELAY_SECONDS = float(os.environ.get("LT_SHUTDOWN_DELAY") or 0.5)
 NOTES_WAIT_SECONDS = float(os.environ.get("LT_NOTES_WAIT_SECONDS") or 120)
-
-# 「关窗自动停」默认关闭：pagehide 在窗口被遮挡、最小化、切虚拟桌面、reload 时都会触发，
-# 单凭它判定「用户关了窗口」会误杀正在录课的服务。只有 LT_AUTOSTOP=1 才启用。
-AUTOSTOP = os.environ.get("LT_AUTOSTOP") == "1"
-# 最近这么多秒内还有转写/存音频/整理请求 → 认为「正在干活」，pagehide 一律忽略。
-ACTIVE_WORK_SECONDS = float(os.environ.get("LT_ACTIVE_WORK_SECONDS") or 120)
-# pagehide 之前这么久以内，页面必须发过请求（心跳）；否则说明不是「刚关窗」。
-HEARTBEAT_SECONDS = float(os.environ.get("LT_HEARTBEAT_SECONDS") or 10)
-
-# 最近一次「真正干活」和「页面还活着」的时间
-LAST_WORK = [0.0]
-LAST_PAGE = [0.0]
-_LOGGED_ONCE = set()
-
-# 「页面还在」的请求：首屏资源 + 页面自己轮询的接口。不能把 /api/ping 算进来——
-# 守护进程每秒探一次活，算进来就变成「永远有页面连接」。
-PAGE_HIT_ROUTES = {
-    "/", "/index.html", "/app.js", "/style.css", "/app.ico",
-    "/favicon.ico", "/manifest.json",
-    "/api/config", "/api/health", "/api/stats", "/api/history",
-    "/api/lifecycle", "/api/notes-progress",
-}
-
-# 这些 POST 代表「真在干活」（录音上传 / 转写 / 整理 / 保存），最近有它就不许自动停。
-WORK_ROUTES = {
-    "/api/segment", "/api/transcribe", "/api/transcribe-file",
-    "/api/notes", "/api/save", "/api/export", "/api/chatter",
-    "/api/translate", "/api/words", "/api/shot",
-}
-
-
-def _log_once(key: str, msg: str) -> None:
-    """同一类事件只记一次日志，别让每次 pagehide 都刷屏。"""
-    if key in _LOGGED_ONCE:
-        return
-    _LOGGED_ONCE.add(key)
-    _log(msg)
 
 
 def stop_flag_exists() -> bool:
@@ -2368,6 +4228,59 @@ def write_stop_flag(source: str, reason: str = "") -> None:
         STOP_FLAG.write_text(text, encoding="utf-8")
     except OSError as exc:
         _log(f"[lifecycle] 写 {STOP_FLAG} 失败：{exc}")
+
+
+# ---------------- 页面关闭 → 延迟停止（1.5 秒宽限，仅 GET / 可撤销） ----------------
+# 页面关窗时前端 POST /api/client-closed。收到合法 intent=stop 后不写 stop.flag，
+# 只在内存里挂 1.5 秒倒计时；期间只有 GET /（刷新/重开页面）能撤销。
+# 到点才写 stop.flag（source=client-closed），再走和 /api/shutdown 相同的
+# 优雅退出路径：等后台整理最多 120 秒 → flush → 退出。
+CLIENT_CLOSE_GRACE_SECONDS = 1.5
+_CLIENT_CLOSE_LOCK = threading.Lock()
+_CLIENT_CLOSE = {
+    "pending": False,   # 宽限期是否还有效
+    "epoch": 0,         # 每次触发/撤销都 +1，旧线程看到不匹配就放弃
+}
+
+
+def _cancel_client_close() -> bool:
+    """宽限期内收到 GET /：撤销退出。返回是否真的撤销了。
+
+    此时 stop.flag 还没写（到点才写），所以只清内存标记，不需要删文件。
+    /api/shutdown 已经提交的退出由 _LIFE["exiting"] 保护，不受这里影响。
+    """
+    with _CLIENT_CLOSE_LOCK:
+        if not _CLIENT_CLOSE["pending"]:
+            return False
+        _CLIENT_CLOSE["pending"] = False
+        _CLIENT_CLOSE["epoch"] += 1
+    _log("[lifecycle] 页面关闭倒计时被页面首屏请求取消（client-closed）")
+    return True
+
+
+def _schedule_client_close() -> None:
+    """挂 1.5 秒宽限倒计时；期间只有 GET / 能撤销，到点才写 stop.flag 并优雅退出。"""
+    with _CLIENT_CLOSE_LOCK:
+        _CLIENT_CLOSE["epoch"] += 1
+        epoch = _CLIENT_CLOSE["epoch"]
+        _CLIENT_CLOSE["pending"] = True
+
+    def run() -> None:
+        try:
+            time.sleep(CLIENT_CLOSE_GRACE_SECONDS)
+            with _CLIENT_CLOSE_LOCK:
+                if (not _CLIENT_CLOSE["pending"]
+                        or _CLIENT_CLOSE["epoch"] != epoch):
+                    return          # 已被 GET / 撤销：什么都不做
+                _CLIENT_CLOSE["pending"] = False
+                _CLIENT_CLOSE["epoch"] += 1
+            _log("[lifecycle] 页面关闭宽限期结束，提交停止（client-closed）")
+            # 和 /api/shutdown 同一条优雅退出路径：写 flag → 等后台整理 → 退出
+            _begin_exit("client-closed", "页面关闭，主动停止（client-closed）")
+        except Exception as exc:      # 退出流程异常也不能把服务卡在半死状态
+            _log(f"[lifecycle] 页面关闭退出流程异常：{exc}")
+
+    threading.Thread(target=run, name="lifecycle-client-close", daemon=True).start()
 
 
 def notes_busy_count() -> int:
@@ -2420,7 +4333,6 @@ def _begin_exit(source: str, reason: str, delay: float | None = None) -> bool:
         if _LIFE["exiting"]:
             return False
         _LIFE["exiting"] = True
-        _LIFE["grace_deadline"] = 0.0
         _LIFE["exit_reason"] = reason
     write_stop_flag(source, reason)
     wait = SHUTDOWN_DELAY_SECONDS if delay is None else float(delay)
@@ -2442,85 +4354,12 @@ def _begin_exit(source: str, reason: str, delay: float | None = None) -> bool:
     return True
 
 
-def _grace_worker(deadline: float) -> None:
-    while True:
-        time.sleep(0.2)
-        with _LIFE_LOCK:
-            if _LIFE["exiting"]:
-                return
-            if _LIFE["grace_deadline"] != deadline:
-                return           # 又来了一次 pagehide / 页面回来了：以新状态为准
-            if time.time() >= deadline:
-                _LIFE["grace_deadline"] = 0.0
-                break
-    # 宽限到点：再确认一次这期间真的没人干活
-    now = time.time()
-    if LAST_WORK[0] and now - LAST_WORK[0] < ACTIVE_WORK_SECONDS:
-        _log(f"[lifecycle] 宽限期到了，但最近 {now - LAST_WORK[0]:.0f}s 内还有转写/整理请求，"
-             "取消自动停止")
-        return
-    _begin_exit("page", f"页面隐藏且 {CLOSE_GRACE_SECONDS:.0f} 秒内没有新连接、也没有活跃工作")
-
-
-def begin_client_closed_grace(hidden: bool = False, where: str = "") -> float:
-    """页面 pagehide 时由 sendBeacon 调到这里。
-
-    只有同时满足下面全部条件才起宽限（任何一条不满足就忽略，服务继续跑）：
-      1. LT_AUTOSTOP=1 —— 默认关闭，启动脚本先不启用；
-      2. 前端明确报告页面已经 hidden（visibilityState === 'hidden'）；
-      3. 最近 ACTIVE_WORK_SECONDS 秒内没有转写 / 存音频 / 整理请求（录课中绝不自动停）；
-      4. pagehide 前 HEARTBEAT_SECONDS 秒内页面还发过请求（证明是「刚关窗」而不是假死）。
-    宽限期内任何页面请求都会取消（见 note_page_hit），到点后还会再查一次活跃工作。
-    """
-    if not AUTOSTOP:
-        _log_once("autostop-off",
-                  "[lifecycle] 收到 pagehide，但自动停止未启用（LT_AUTOSTOP=1 才开），忽略")
-        return 0.0
-    if not hidden:
-        _log("[lifecycle] 收到 pagehide，但页面没有报告 hidden 状态，忽略")
-        return 0.0
-    now = time.time()
-    if LAST_WORK[0] and now - LAST_WORK[0] < ACTIVE_WORK_SECONDS:
-        _log(f"[lifecycle] 收到 pagehide，但 {now - LAST_WORK[0]:.0f}s 前还有转写/整理请求"
-             f"（{ACTIVE_WORK_SECONDS:.0f}s 内有活动就忽略），忽略")
-        return 0.0
-    page_age = now - LAST_PAGE[0] if LAST_PAGE[0] else None
-    if page_age is None or page_age > HEARTBEAT_SECONDS:
-        age_text = f"{page_age:.1f}s" if page_age is not None else "从未"
-        _log(f"[lifecycle] 收到 pagehide，但页面已经 {age_text} 没发过请求"
-             f"（心跳阈值 {HEARTBEAT_SECONDS:.0f}s），不像刚关窗，忽略")
-        return 0.0
-    with _LIFE_LOCK:
-        if _LIFE["exiting"]:
-            return 0.0
-        deadline = now + CLOSE_GRACE_SECONDS
-        _LIFE["grace_deadline"] = deadline
-        _LIFE["close_notified_at"] = now
-    _log(f"[lifecycle] 页面报告已关闭（hidden=true），"
-         f"{CLOSE_GRACE_SECONDS:.0f} 秒内没有新页面连接就退出")
-    threading.Thread(target=_grace_worker, args=(deadline,),
-                     name="client-closed-grace", daemon=True).start()
-    return CLOSE_GRACE_SECONDS
-
-
-def note_page_hit(route: str) -> None:
-    """页面发来请求：既证明「页面还活着」，也取消挂起的关窗宽限。"""
-    LAST_PAGE[0] = time.time()
-    with _LIFE_LOCK:
-        if not _LIFE["grace_deadline"]:
-            return
-        _LIFE["grace_deadline"] = 0.0
-    _log(f"[lifecycle] 宽限期内收到页面请求 {route}，取消退出")
-
-
 def lifecycle_snapshot(port: int = 0) -> dict:
+    """给前端判断「服务是不是正在退出」用；只读。"""
     now = time.time()
     with _LIFE_LOCK:
-        deadline = _LIFE["grace_deadline"]
-        grace_left = max(0.0, deadline - now) if deadline else 0.0
         exiting = bool(_LIFE["exiting"])
         reason = _LIFE["exit_reason"]
-        closed_at = _LIFE["close_notified_at"]
     return {
         "managed": True,
         "stop_flag": stop_flag_exists(),
@@ -2528,18 +4367,10 @@ def lifecycle_snapshot(port: int = 0) -> dict:
         "uptime": round(now - PROCESS_STARTED, 1),
         "pid": os.getpid(),
         "port": port,
-        "autostop": AUTOSTOP,
-        "grace_seconds": CLOSE_GRACE_SECONDS,
-        "grace_remaining": round(grace_left, 1),
         "exiting": exiting,
         "exit_reason": reason,
-        "client_closed_at": round(closed_at, 3) if closed_at else 0,
         "notes_busy": notes_busy_count(),
         "notes_wait_seconds": NOTES_WAIT_SECONDS,
-        "active_work_seconds": ACTIVE_WORK_SECONDS,
-        "last_work_age": round(now - LAST_WORK[0], 1) if LAST_WORK[0] else None,
-        "last_page_age": round(now - LAST_PAGE[0], 1) if LAST_PAGE[0] else None,
-        "recording_active": bool(LAST_WORK[0] and now - LAST_WORK[0] < ACTIVE_WORK_SECONDS),
     }
 
 
@@ -2609,8 +4440,19 @@ class ExclusiveServer(ThreadingHTTPServer):
 
 
 class Handler(SimpleHTTPRequestHandler):
+    # BaseRequestHandler.__init__ 里就会跑完整个请求，__init__ 末尾再赋值来不及：
+    # 这两个 /api/asr-stream 用的状态必须是类属性兜底，握手时再补上。
+    _ws_lock = None
+    _ws_dead = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(BASE), **kwargs)
+        self._request_t0 = 0.0
+        self._pending_error = ""
+        self._problem_logged = False
+        # /api/asr-stream 接管连接之后：写帧加锁（reader 线程回 pong 也要写）
+        self._ws_lock = threading.Lock()
+        self._ws_dead = False
 
     def log_message(self, fmt, *args):  # 安静一点
         sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
@@ -2627,11 +4469,36 @@ class Handler(SimpleHTTPRequestHandler):
         except OSError:
             pass
 
-    def send_response(self, code, message=None):
+    def _begin_request(self):
+        """记一次请求的起点；后面的非 2xx 用它算耗时、写 problem.log"""
+        self._request_t0 = time.perf_counter()
+        self._pending_error = ""
+        self._problem_logged = False
 
+    def _log_problem_response(self, code: int) -> None:
+        if getattr(self, "_problem_logged", False):
+            return
+        self._problem_logged = True
+        t0 = getattr(self, "_request_t0", 0.0)
+        elapsed = int((time.perf_counter() - t0) * 1000) if t0 else 0
+        route = (self.path or "").split("?", 1)[0]
+        _log_problem(
+            getattr(self, "command", "") or "-",
+            route,
+            code,
+            elapsed,
+            getattr(self, "_pending_error", "") or "",
+        )
+
+    def send_response(self, code, message=None):
         super().send_response(code, message)
         # 开发中反复改前端，禁用缓存，避免浏览器拿着旧 app.js 跑
         self.send_header("Cache-Control", "no-store, must-revalidate")
+        if code >= 300:
+            try:
+                self._log_problem_response(code)
+            except Exception:      # 写日志绝不能影响响应
+                pass
 
     def _cors(self):
         # 只对同源页面回显，别再全站 *（否则任意网页能读走整库笔记）
@@ -2650,6 +4517,8 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _json(self, code: int, data: dict):
         blob = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        # 先告诉 send_response 这次失败的摘要，problem.log 才知道记什么
+        self._pending_error = str(data.get("error") or data.get("hint") or "")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(blob)))
@@ -2674,35 +4543,379 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception:
                 return None
 
+    # ------------------------------------------------------------ WebSocket
+    # 只给 /api/asr-stream 用：浏览器 <-> 本地服务 <-> 有道。手写 RFC6455 的
+    # 最小子集（binary / text / ping / close），换掉 http.server 之后不再读 HTTP。
+    def _ws_handshake(self) -> bool:
+        key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        upgrade = (self.headers.get("Upgrade") or "").strip().lower()
+        if not key or upgrade != "websocket":
+            self._json(400, {"error": "这不是 WebSocket 握手请求"})
+            return False
+        self._ws_lock = threading.Lock()
+        self._ws_dead = False
+        accept = base64.b64encode(hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+        self.log_request(101)
+        # http.server 默认是 HTTP/1.0；WebSocket 握手必须是 1.1，否则浏览器/客户端直接拒
+        self.protocol_version = "HTTP/1.1"
+        self.send_response_only(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        try:
+            self.wfile.flush()
+        except (ConnectionError, OSError):
+            return False
+        self.close_connection = True      # 后面由我们自己读帧，不再解析 HTTP 请求
+        return True
+
+    def _ws_read_frame(self):
+        """读一帧 → (opcode, payload)；对端关闭返回 (None, b'')。"""
+        head = self.rfile.read(2)
+        if not head or len(head) < 2:
+            return None, b""
+        b1, b2 = head[0], head[1]
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self.rfile.read(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self.rfile.read(8))[0]
+        if length > 4 * 1024 * 1024:      # 我们自己只发 3.2KB 的音频帧，防一个包打爆内存
+            raise ValueError("WebSocket 帧太大")
+        mask = self.rfile.read(4) if masked else b""
+        data = self.rfile.read(length) if length else b""
+        if len(data) < length:
+            return None, b""
+        if masked:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        return opcode, data
+
+    def _ws_write_frame(self, opcode: int, payload: bytes = b"") -> None:
+        with self._ws_lock:
+            if self._ws_dead:
+                return
+            header = bytearray([0x80 | opcode])
+            n = len(payload)
+            if n < 126:
+                header.append(n)
+            elif n < 65536:
+                header.append(126)
+                header += struct.pack("!H", n)
+            else:
+                header.append(127)
+                header += struct.pack("!Q", n)
+            try:
+                self.wfile.write(bytes(header) + payload)
+                self.wfile.flush()
+            except (ConnectionError, OSError):
+                self._ws_dead = True
+
+    def _ws_send_json(self, obj: dict) -> None:
+        self._ws_write_frame(0x1, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def _ws_close(self, code: int = 1000, reason: str = "") -> None:
+        try:
+            self._ws_write_frame(0x8, struct.pack("!H", code) + reason.encode("utf-8")[:80])
+        except Exception:                 # noqa: BLE001  关连接失败不影响任何状态
+            pass
+        self._ws_dead = True
+
+    def _asr_stream_local(self):
+        """本地·流式实时字幕：浏览器推 16k/16bit/单声道 PCM，服务端边收边解。
+
+        - 模型懒加载（首次约 2~3 秒），没下载 / 加载失败都明确报错并关连接；
+        - 全程不联网、不翻译，只回原文 partial / final；
+        - 收到 {"end":"true"} 后把尾巴解完，发最终句（isEnd=true）再关。
+        """
+        if not self._ws_handshake():
+            return None
+        if stream_asr is None:
+            self._ws_send_json({"type": "error", "text": "", "translation": "",
+                                "segId": 0, "errorCode": "module-missing",
+                                "msg": "安装目录里没有 stream_asr.py，本地流式不可用",
+                                "isEnd": True})
+            self._ws_close(1011, "no module")
+            return None
+        if not stream_asr.available():
+            self._ws_send_json({"type": "error", "text": "", "translation": "",
+                                "segId": 0, "errorCode": "model-missing",
+                                "msg": "本地流式模型还没下载：设置 → 识别方式 → 本地·流式 → 下载模型（约 340MB）",
+                                "isEnd": True})
+            self._ws_close(1011, "model missing")
+            return None
+        try:
+            rec = stream_asr.recognizer()
+        except Exception as exc:               # noqa: BLE001
+            _asr_log(f"[stream] 模型加载失败：{exc}")
+            self._ws_send_json({"type": "error", "text": "", "translation": "",
+                                "segId": 0, "errorCode": "model-load",
+                                "msg": f"本地流式模型加载失败：{exc}", "isEnd": True})
+            self._ws_close(1011, "load failed")
+            return None
+
+        import numpy as np
+
+        self._ws_send_json({"type": "started", "text": "", "translation": "",
+                            "segId": 0, "isEnd": False})
+        _asr_log(f"[stream] 本地流式开始 load_ms={stream_asr.load_ms():.0f}")
+
+        audio_q: queue.Queue = queue.Queue(maxsize=600)   # 最长 60 秒音频，防止内存失控
+        end_evt = threading.Event()
+        stop_evt = threading.Event()
+        stats = {"partial": 0, "final": 0}
+
+        def send(kind: str, text: str = "", seg: int = 0, is_end: bool = False) -> None:
+            stats[kind] = stats.get(kind, 0) + 1
+            self._ws_send_json({"type": kind, "text": text, "translation": "",
+                                "segId": seg, "isEnd": bool(is_end)})
+
+        def browser_reader() -> None:
+            try:
+                while not stop_evt.is_set():
+                    op, data = self._ws_read_frame()
+                    if op is None:
+                        break
+                    if op == 0x2:                       # 二进制 = PCM 帧
+                        try:
+                            audio_q.put(data, timeout=1)
+                        except queue.Full:
+                            pass
+                    elif op == 0x1:                     # 文本：只认 {"end":"true"}
+                        try:
+                            obj = json.loads(data.decode("utf-8", "replace"))
+                        except Exception:               # noqa: BLE001
+                            obj = {}
+                        if isinstance(obj, dict) and str(obj.get("end", "")).strip().lower() in ("true", "1"):
+                            end_evt.set()
+                    elif op == 0x9:                     # ping → pong
+                        self._ws_write_frame(0xA, data)
+                    elif op == 0x8:                     # close
+                        break
+            except Exception:                           # noqa: BLE001  对端断开很正常
+                pass
+            finally:
+                if not end_evt.is_set():
+                    stop_evt.set()
+
+        threading.Thread(target=browser_reader, name="local-stream-read", daemon=True).start()
+
+        stream = rec.create_stream()
+        chunk_bytes = 16000 * 2 * 320 // 1000      # 320ms / 16bit，实测 2 线程的甜点
+        raw_buf = bytearray()
+        seg = 1
+        last_text = ""
+        decoded = 0
+        decode_ms = 0.0
+        t_start = time.time()
+
+        def feed(block: bytes) -> None:
+            """喂一块 PCM → 解码 → 回推 partial / 句末 final。"""
+            nonlocal seg, last_text, decoded, decode_ms
+            samples = np.frombuffer(block, dtype="<i2").astype(np.float32) / 32768.0
+            t_feed = time.perf_counter()
+            with stream_asr.REC_LOCK:
+                stream.accept_waveform(16000, samples)
+                while rec.is_ready(stream):
+                    rec.decode_stream(stream)
+                text = (rec.get_result(stream) or "").strip()
+                endpoint = bool(rec.is_endpoint(stream))
+                if endpoint:
+                    rec.reset(stream)
+            decode_ms += (time.perf_counter() - t_feed) * 1000
+            decoded += 1
+            if text and text != last_text:
+                last_text = text
+                send("partial", text, seg)
+            if endpoint:
+                if text:
+                    send("final", text, seg)
+                seg += 1
+                last_text = ""
+
+        try:
+            while True:
+                try:
+                    data = audio_q.get(timeout=0.05)
+                except queue.Empty:
+                    data = None
+                if data:
+                    raw_buf.extend(data)
+
+                while len(raw_buf) >= chunk_bytes:
+                    block = bytes(raw_buf[:chunk_bytes])
+                    del raw_buf[:chunk_bytes]
+                    feed(block)
+
+                if end_evt.is_set():
+                    if raw_buf:
+                        feed(bytes(raw_buf))
+                        raw_buf.clear()
+                    # 尾巴 0.5 秒静音：把最后一个字/半句逼出来
+                    t_feed = time.perf_counter()
+                    with stream_asr.REC_LOCK:
+                        stream.accept_waveform(16000, np.zeros(8000, dtype=np.float32))
+                        stream.input_finished()
+                        while rec.is_ready(stream):
+                            rec.decode_stream(stream)
+                        text = (rec.get_result(stream) or "").strip()
+                    decode_ms += (time.perf_counter() - t_feed) * 1000
+                    if text and text != last_text:
+                        send("partial", text, seg)
+                    send("final", text, seg, True)
+                    break
+
+                if stop_evt.is_set() and audio_q.empty():
+                    break
+        except Exception as exc:                    # noqa: BLE001
+            _asr_log(f"[stream] 本地流式异常：{exc}")
+            try:
+                self._ws_send_json({"type": "error", "text": "", "translation": "",
+                                    "segId": seg, "errorCode": "infer",
+                                    "msg": f"本地流式识别异常：{exc}", "isEnd": True})
+            except Exception:                       # noqa: BLE001
+                pass
+        finally:
+            stop_evt.set()
+            self._ws_close(1000)
+            audio_ms = decoded * 320
+            rtf = (decode_ms / audio_ms) if audio_ms else 0.0
+            _asr_log(
+                f"[stream] 本地流式结束 {int((time.time() - t_start) * 1000)}ms "
+                f"decoded={decoded} audio_ms={audio_ms} decode_ms={int(decode_ms)} "
+                f"rtf={rtf:.4f} partial={stats['partial']} final={stats['final']}")
+        return None
+
+    def _asr_stream(self):
+        """实时字幕桥：mode=local 走本机流式模型；默认 / mode=youdao 走有道。"""
+        if not _origin_allowed((self.headers.get("Origin") or "").strip()):
+            return self._json(403, {"error": "跨站请求被拒绝"})
+        qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+        stream_mode = str((qs.get("mode") or ["youdao"])[0]).strip().lower()
+        if stream_mode == "local":
+            return self._asr_stream_local()
+        cfg = load_config()               # 每次现读：改完设置不用重启
+        if not self._ws_handshake():
+            return None
+        if not _yd_ready(cfg):
+            self._ws_send_json({"type": "error", "text": "", "translation": "", "segId": 0,
+                                "errorCode": "not-configured",
+                                "msg": "有道 appKey / appSecret 还没填：设置 → 识别方式 → 有道云·实时同传"})
+            self._ws_close(1008, "no key")
+            return None
+        url = yd_ws_url(cfg)
+        # 服务端始终订阅 /stream-si；yd_translate 只是前端显示开关，不参与选路。
+        _asr_log(f"[yd] 实时字幕开始 mode=si model={_yd_model_name(cfg)} "
+                 f"display={'bi' if cfg.get('yd_translate') is not False else 'src'}")
+
+        frame_q: queue.Queue = queue.Queue(maxsize=400)   # 浏览器 → 有道（最长 40 秒音频）
+        out_q: queue.Queue = queue.Queue()                # 有道 → 浏览器
+        end_evt = threading.Event()
+        stop_evt = threading.Event()
+
+        def browser_reader() -> None:
+            try:
+                while not stop_evt.is_set():
+                    op, data = self._ws_read_frame()
+                    if op is None:
+                        break
+                    if op == 0x2:                     # 二进制 = PCM 帧，原样转发
+                        try:
+                            frame_q.put(data, timeout=1)
+                        except queue.Full:
+                            pass
+                    elif op == 0x1:                   # 文本：只认 {"end":"true"}
+                        try:
+                            obj = json.loads(data.decode("utf-8", "replace"))
+                        except Exception:             # noqa: BLE001
+                            obj = {}
+                        if str(obj.get("end", "")).strip().lower() in ("true", "1"):
+                            end_evt.set()
+                    elif op == 0x9:                   # ping → pong
+                        self._ws_write_frame(0xA, data)
+                    elif op == 0x8:                   # close
+                        break
+            except Exception:                         # noqa: BLE001  对端断开很正常
+                pass
+            finally:
+                stop_evt.set()
+
+        def youdao_pump() -> None:
+            try:
+                asyncio.run(_yd_pump(url, frame_q, end_evt, out_q, stop_evt))
+            except Exception as exc:                  # noqa: BLE001
+                out_q.put({"type": "error", "text": "", "translation": "", "segId": 0,
+                           "errorCode": "pump", "msg": f"实时字幕线程异常：{exc}", "isEnd": True})
+                stop_evt.set()
+
+        threading.Thread(target=browser_reader, name="yd-ws-read", daemon=True).start()
+        threading.Thread(target=youdao_pump, name="yd-ws-pump", daemon=True).start()
+
+        try:
+            while True:
+                try:
+                    msg = out_q.get(timeout=0.2)
+                except queue.Empty:
+                    if stop_evt.is_set():
+                        break
+                    continue
+                self._ws_send_json(msg)
+                if msg.get("type") == "error" or msg.get("isEnd"):
+                    break
+        finally:
+            stop_evt.set()
+            self._ws_close(1000)
+            _asr_log("[yd] 实时字幕结束")
+        return None
+
     def do_GET(self):
+        self._begin_request()
         self._log_line(f"GET  {self.path}  from {self.client_address[0]}")
-        route = self.path.split("?")[0]
-        # 关窗宽限期里页面又连上来了（刷新 / 重开）→ 取消退出
-        if route in PAGE_HIT_ROUTES:
-            note_page_hit(route)
+        route = self.path.split("?")[0]        # 宽限期内只有页面首屏（GET /）算撤销：刷新/重开页面。
+        # 其它 /api/* 请求（尤其是守护每 1 秒一次的 /api/ping）一律不算，
+        # 否则关窗退出会被守护探活永久抵消。
+        if route == "/":
+            try:
+                _cancel_client_close()
+            except Exception as exc:      # 撤销失败绝不影响这次请求
+                _log(f"[lifecycle] 取消页面关闭倒计时异常：{exc}")
         if route == "/api/ping":
             # 极轻量：不碰外部接口，只用来判断本地服务是否活着
             return self._json(200, {"ok": True, "pid": os.getpid()})
 
+        if route == "/api/asr-stream":
+            return self._asr_stream()
+
+        if route == "/api/asr-model/status":
+            # 本地·流式模型状态：前端下载进度条就轮询这个（只查文件，很快）
+            return self._json(200, _stream_model_status())
+
+        if route == "/api/logs/tail":
+            # 本机排障用：只允许 server / client / problem 三个名字
+            if not _is_loopback(self.client_address[0]):
+                return self._json(403, {"error": "只允许本机查看日志"})
+            qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            name = (qs.get("name") or ["server"])[0]
+            try:
+                n = int((qs.get("n") or ["200"])[0])
+            except (TypeError, ValueError):
+                n = 200
+            n = max(1, min(n, 500))
+            path = TAIL_LOGS.get(name)
+            if not path:
+                return self._json(400, {"error": "只能查看 server / client / problem 三个日志"})
+            try:
+                lines = _tail_lines(path, n)
+            except OSError as exc:
+                return self._json(500, {"error": f"读日志失败：{exc}"})
+            return self._json(200, {"name": name, "n": len(lines), "lines": lines})
+
         if route == "/api/lifecycle":
             # 给前端显示「服务受谁管理、还剩几秒退出」用
             return self._json(200, lifecycle_snapshot(int(self.server.server_address[1])))
-
-        if route == "/api/watchdog":
-            cfg = load_config()
-            now = time.time()
-            return self._json(200, {
-                "enabled": bool(cfg.get("watchdog_restart", False)),
-                "strict": bool(cfg.get("watchdog_strict", False)),
-                "fails": WATCHDOG["fails"],
-                "last_check": WATCHDOG["last_check"],
-                "last_alive": WATCHDOG["last_alive"],
-                "since_check": round(now - WATCHDOG["last_check"], 1) if WATCHDOG["last_check"] else None,
-                "idle_for": round(now - LAST_ACTIVITY[0], 1),
-                "interval": float(os.environ.get("DICT_PROBE_SECONDS", "45")),
-                "threshold": int(os.environ.get("DICT_PROBE_FAILS", "3")),
-                "pid": os.getpid(),
-            })
 
         if route == "/api/notes-progress":
             qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
@@ -2712,7 +4925,6 @@ class Handler(SimpleHTTPRequestHandler):
         if route == "/api/config":
             return self._json(200, public_config(load_config()))
         if route == "/api/health":
-            _touch()
             return self._json(200, health())
         if route == "/api/stats":
             try:
@@ -2743,6 +4955,17 @@ class Handler(SimpleHTTPRequestHandler):
             self.wfile.write(data)
             return
 
+        if route == "/api/transcript-source":
+            query = urllib.parse.urlsplit(self.path).query
+            paths = urllib.parse.parse_qs(query, keep_blank_values=True).get("path", [])
+            if len(paths) != 1:
+                return self._json(400, {"error": "需要一个文档路径参数 path"})
+            try:
+                return self._json(200, {"path": str(transcript_source(paths[0]))})
+            except TranscriptSourceError as exc:
+                return self._json(exc.status, {"error": str(exc)})
+            except (OSError, UnicodeError, ValueError, RuntimeError):
+                return self._json(400, {"error": "无法读取文件或核实转写稿来源"})
         if route == "/api/doc":
             q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
             try:
@@ -2763,6 +4986,8 @@ class Handler(SimpleHTTPRequestHandler):
             q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
             src = (q.get("path") or [""])[0]
             fmt = ((q.get("fmt") or ["html"])[0] or "html").lower()
+            if fmt == "pdf":
+                return self._json(400, {"error": "PDF 导出已下线，请用 Word 或 HTML"})
             try:
                 data, name, mime = export_doc(src, fmt)
                 self.send_response(200)
@@ -2779,31 +5004,64 @@ class Handler(SimpleHTTPRequestHandler):
             q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
             sid = (q.get("session") or [""])[0]
             try:
-                return self._json(200, diarize(sid))
+                return self._json(200, _diarize_cached(sid))
             except Exception as exc:
                 return self._json(400, {"error": str(exc)})
         if route == "/api/segments":
             q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
             sid = (q.get("session") or [""])[0]
             return self._json(200, {"seqs": list_segments(sid)})
+        if route == "/api/orphans":
+            q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            sid = (q.get("session") or [""])[0]
+            try:
+                return self._json(200, list_orphan_audio(sid))
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
         # 只放行前端资源和模型文件；config.json、sessions、logs 一律不给
         if route in STATIC_ALLOW or route.startswith(("/emotion-ball/", "/models/", "/vendor/")):
             return super().do_GET()
         return self._json(404, {"error": "没有这个资源"})
 
+    def _asr_test(self, body: bytes):
+        """「测试连接」：0.5 秒静音探一次 started，失败把错误码和人话一起给页面。
+
+        允许带上还没保存的 appKey/appSecret（表单里刚填完就能测），
+        但绝不把 key 写进日志或回包。
+        """
+        if not _is_loopback(self.client_address[0]):
+            return self._json(403, {"error": "只允许本机测试"})
+        try:
+            payload = json.loads(body or b"{}")
+        except Exception:                 # noqa: BLE001
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        cfg = load_config()               # 每次现读，不用重启服务
+        for key, field in (("yd_appkey", "appkey"), ("yd_secret", "secret")):
+            val = str(payload.get(field) or "").replace("\u200b", "").replace("\u00a0", " ").strip()
+            if val:
+                cfg[key] = val
+        if "translate" in payload:
+            raw = payload.get("translate")
+            cfg["yd_translate"] = raw is True or str(raw).strip().lower() in ("1", "true", "on", "yes")
+        if payload.get("model"):
+            cfg["yd_model"] = "accurate" if str(payload["model"]).strip().lower() == "accurate" else "fast"
+        res = youdao_test(cfg)
+        _asr_log(f"[yd] test ok={res['ok']} mode={res['mode']} "
+                 f"code={res.get('errorCode') or '-'} ms={res.get('ms', '-')}")
+        if not res["ok"]:
+            res["error"] = res["msg"]     # problem.log 里也留一条，排障不用问用户
+        return self._json(200 if res["ok"] else 400, res)
+
     def do_POST(self):
+        self._begin_request()
         self._log_line(f"POST {self.path}  from {self.client_address[0]}")
         # 别让随便一个网页就能往本机接口写东西（改配置、花额度、灌截图）
         origin = (self.headers.get("Origin") or "").strip()
         if not _origin_allowed(origin):
             return self._json(403, {"error": "跨站请求被拒绝"})
-        _touch()
         route = self.path.split("?")[0]
-        # 页面还在 + 是否在干活：自动停止的安全门靠这两个时间戳判断
-        if route != "/api/client-closed":
-            note_page_hit(route)
-            if route in WORK_ROUTES:
-                LAST_WORK[0] = time.time()
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
@@ -2827,25 +5085,50 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
         if route == "/api/client-closed":
-            # 页面 pagehide 时 sendBeacon 过来。注意：这里只是「申请」，真正要不要停
-            # 由 begin_client_closed_grace 按 hidden / 活跃工作 / 心跳三道门判断。
+            # 页面关窗上报：只挂 1.5 秒内存倒计时并回包，不立刻写 stop.flag；
+            # 期间只有 GET / 能撤销（见 do_GET），到点才提交优雅退出。
             if not _is_loopback(self.client_address[0]):
-                return self._json(403, {"error": "只允许本机上报"})
-            hidden = False
+                return self._json(403, {"error": "只允许本机上报页面关闭"})
+            qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            body_intent = None
+            if body:
+                try:
+                    payload = json.loads(body)
+                except Exception:
+                    return self._json(400, {"error": "body 必须是 JSON"})
+                if not isinstance(payload, dict):
+                    return self._json(400, {"error": "body 必须是 JSON 对象"})
+                body_intent = payload.get("intent")
+            query_intent = (qs.get("intent") or [None])[0]
+            # body 里写了 intent 就以 body 为准，否则看 query
+            intent = body_intent if body_intent is not None else query_intent
+            if intent != "stop":
+                return self._json(400, {"error": "intent 必须是 stop"})
+            # 另一个标签页可能还在录音：录着就忽略这次关窗停止，别把正在录的服务停掉
+            with _WAKE_LOCK:
+                recording = _RECORD["on"]
+                last_beat = _RECORD["last"]
+            if recording and (time.time() - last_beat) <= WAKE_ACTIVE_SEC:
+                _log("[lifecycle] 关窗停止请求被忽略（正在录音，另一个页面可能还开着）")
+                return self._json(200, {"ok": True, "ignored": "recording"})
+            _schedule_client_close()
+            return self._json(200, {"ok": True,
+                                    "grace_seconds": CLIENT_CLOSE_GRACE_SECONDS})
+
+        if route == "/api/shot/backfill":
             try:
                 payload = json.loads(body or b"{}")
-                if isinstance(payload, dict):
-                    hidden = bool(payload.get("hidden")) or (
-                        str(payload.get("visibility") or "").strip().lower() == "hidden")
-            except Exception:
-                hidden = False
-            grace = begin_client_closed_grace(hidden, self.client_address[0])
-            return self._json(200, {
-                "ok": True,
-                "autostop": AUTOSTOP,
-                "hidden_seen": hidden,
-                "grace_seconds": grace,
-            })
+                if not isinstance(payload, dict):
+                    raise ValueError("body 必须是 JSON 对象")
+                return self._json(200, backfill_shot(payload))
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            except PermissionError as exc:
+                return self._json(403, {"error": str(exc)})
+            except RuntimeError as exc:
+                return self._json(500, {"error": str(exc)})
+            except Exception as exc:
+                return self._json(500, {"error": f"回填失败：{exc}"})
 
         if route == "/api/shot":
             qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
@@ -2861,6 +5144,14 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(400, {"error": str(exc)})
             return self._json(200, info)
 
+        if route == "/api/record":
+            # 页面录音状态心跳：on=1 表示正在录音（保持系统唤醒），on=0 表示停止
+            qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            raw = (qs.get("on") or [""])[0].strip().lower()
+            on = raw in ("1", "true", "on", "yes")
+            _record_state(on)
+            return self._json(200, {"ok": True, "recording": on})
+
         if route == "/api/client-log":
             try:
                 payload = json.loads(body or b"{}")
@@ -2868,6 +5159,21 @@ class Handler(SimpleHTTPRequestHandler):
                 payload = {}
             _log_client(payload if isinstance(payload, dict) else {})
             return self._json(200, {"ok": True})
+
+        if route == "/api/asr-test":
+            return self._asr_test(body)
+
+        if route == "/api/asr-model/download":
+            # 后台下载本地流式模型（约 340MB），支持断点续传；进度靠 status 轮询
+            if stream_asr is None:
+                return self._json(500, {"error": "安装目录里没有 stream_asr.py，无法下载模型"})
+            try:
+                st = stream_asr.start_download()
+            except Exception as exc:            # noqa: BLE001
+                return self._json(500, {"error": f"启动模型下载失败：{exc}"})
+            _asr_log(f"[stream] 模型下载开始 installed={st.get('installed')} "
+                     f"downloaded={st.get('downloaded')}/{st.get('total')}")
+            return self._json(200, st)
 
         if route == "/api/config":
             try:
@@ -2919,11 +5225,23 @@ class Handler(SimpleHTTPRequestHandler):
                                 seq = int(pair[4:])
                             except ValueError:
                                 seq = 0
-                if sess_id and seq:
+                if sess_id and seq and diarize_enabled():
                     threading.Thread(
                         target=remember_speaker, args=(sess_id, seq, body), daemon=True
                     ).start()
-                return self._json(200, {"text": text})
+                payload = {"text": text}
+                fb = getattr(_ASR_LAST, "fallback", "")
+                if fb:
+                    # 本地识别不可用、已自动改走云端：多带这两个键让页面/排障看得见，
+                    # 正常路径（本地成功）响应仍是 {"text": ...}，结构不变
+                    payload["fallback"] = fb
+                    payload["asr_mode"] = "cloud"
+                    payload["fallback_reason"] = getattr(_ASR_LAST, "reason", "")
+                if diarize_enabled():
+                    # 兼容字段：单段识别此刻只有占位 0，真正的「发言人一/二」由
+                    # /api/diarize 汇总全部向量后给前端；关闭时连这个键都不出现。
+                    payload["spk"] = 0
+                return self._json(200, payload)
             except RuntimeError as exc:
                 return self._json(400, {"error": str(exc)})
             except Exception as exc:
@@ -2974,11 +5292,39 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as exc:
                 return self._json(500, {"error": f"服务端异常：{exc}"})
 
+        if route == "/api/live-fix":
+            try:
+                payload = json.loads(body or b"{}")
+            except Exception:
+                return self._json(400, {"ok": False, "text": "", "error": "body 必须是 JSON 对象"})
+            if not isinstance(payload, dict):
+                return self._json(400, {"ok": False, "text": "", "error": "body 必须是 JSON 对象"})
+            raw = payload.get("text")
+            if not isinstance(raw, str) or not raw.strip():
+                return self._json(400, {"ok": False, "text": "", "error": "缺少要校正的 text"})
+            text = raw.strip()
+            cfg = load_config()
+            flag = cfg.get("live_fix")
+            enabled = flag is True or str(flag).strip().lower() in ("1", "true", "on", "yes")
+            if asr_mode(cfg) not in ("local", "stream") or not enabled:
+                return self._json(200, {"ok": False, "text": text, "error": "实时纠错未开启"})
+            if len(text) > 1000:
+                return self._json(200, {"ok": False, "text": text, "error": "句子太长，保持原文"})
+            try:
+                fixed = live_fix_correct(cfg, text)
+            except Exception as exc:
+                err = _live_fix_redact(str(exc), cfg.get("notes_api_key") or "")
+                return self._json(200, {"ok": False, "text": text, "error": err[:160]})
+            return self._json(200, {"ok": True, "text": fixed})
+
         if route == "/api/notes":
             try:
                 payload = json.loads(body or b"{}")
-                if not payload.get("shots") and payload.get("source"):
-                    payload["shots"] = load_shots_sidecar(payload["source"])
+                if "annotations" in payload:
+                    payload["annotations"] = _normalize_annotations(payload["annotations"])
+                source = _readable_transcript(payload.get("source"))
+                if not payload.get("shots") and source is not None:
+                    payload["shots"] = load_shots_sidecar(source)
                 if payload.get("background"):
                     try:
                         accepted = submit_notes(payload)
@@ -2986,7 +5332,7 @@ class Handler(SimpleHTTPRequestHandler):
                         return self._json(409, {"error": str(exc)})
                     return self._json(202, accepted)
                 return self._json(200, generate_notes(payload))
-            except RuntimeError as exc:
+            except (RuntimeError, ValueError) as exc:
                 return self._json(400, {"error": str(exc)})
             except Exception as exc:
                 return self._json(500, {"error": f"服务端异常：{exc}"})
@@ -2997,9 +5343,15 @@ class Handler(SimpleHTTPRequestHandler):
                 path = save_session(payload)
                 if "shots" in payload:
                     save_shots_sidecar(path, payload.get("shots") or [])
-                return self._json(200, {"path": path})
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
             except Exception as exc:
                 return self._json(500, {"error": f"保存失败：{exc}"})
+            try:
+                _cleanup_saved_audio(payload)
+            except Exception:
+                LOG.exception("已保存转写稿，清理音频失败")
+            return self._json(200, {"path": path})
 
         return self._json(404, {"error": "未知接口"})
 
@@ -3059,6 +5411,7 @@ def main():
             print(f"[warn] config.json 写不进去（{CONFIG_PATH}）：{exc}", file=sys.stderr)
 
     install_api_opener()
+    _start_wake_thread()          # Windows：录音期间别让系统待机（其它平台线程内自动跳过）
 
     try:
         host = "::" if args.host in ("127.0.0.1", "localhost", "0.0.0.0") else args.host
@@ -3077,16 +5430,24 @@ def main():
         print(f"[fatal] {msg}", file=sys.stderr, flush=True)
         _flush_logs()
         raise SystemExit(2)
-    start_watchdog()
     swept = sweep_audio()
     if swept:
-        print(f"清理了 {swept} 个未转写的历史音频片段")
+        print(f"清理了 {swept} 个空音频目录")
     print(f"课堂实时转写已启动： http://{args.host}:{args.port}")
     print(f"数据目录：{DATA}")
     if DATA_FALLBACK_ACTIVE:
         print(f"  （程序目录不可写，已自动改存这里；原因：{DATA_FALLBACK_REASON}）")
     print(f"配置：{CONFIG_PATH}")
-    if not cfg.get("api_key"):
+    if cfg.get("diarize"):
+        _log("[diarize] 已开启（设置开关）")
+    else:
+        _log("[diarize] 已关闭（配置开关）")
+    _mode = asr_mode(cfg)
+    _st = _asr_health({"asr_mode": _mode, "base_url": cfg.get("base_url", ""),
+                       "api_key": cfg.get("api_key", "")})
+    print(f"识别方式：{_mode}（{_st.get('msg', '')}）")
+    _log(f"[asr] 启动：mode={_mode} state={_st.get('state', '')} msg={_st.get('msg', '')}")
+    if _mode == "cloud" and not cfg.get("api_key"):
         print("提示：还没有 API Key，页面右上角「设置」里填。")
     try:
         srv.serve_forever()

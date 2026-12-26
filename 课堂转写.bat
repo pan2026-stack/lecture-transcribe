@@ -9,6 +9,14 @@ set "PORT=8787"
 if defined LT_PORT set "PORT=%LT_PORT%"
 set "URL=http://127.0.0.1:%PORT%"
 set "FLAG=%APP%\logs\stop.flag"
+cd /d "%APP%"
+
+rem ---------- 0) 守护等待模式 ----------
+rem 由主流程 start /b 拉起；等 /api/ping 通了才启动 watchdog，绝不抢在服务之前。
+set "PYW="
+if exist "%APP%\python\pythonw.exe" set "PYW=%APP%\python\pythonw.exe"
+if not defined PYW for %%p in (pythonw.exe) do if not defined PYW if exist "%%~$PATH:p" set "PYW=%%~$PATH:p"
+if /i "%~1"=="__guard" goto :guard
 
 echo.
 echo   ==========================================
@@ -27,57 +35,36 @@ call :trybrowser "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
 
 rem ---------- 2) python ----------
 set "PY="
-set "PYW="
 if exist "%APP%\python\python.exe" set "PY=%APP%\python\python.exe"
-if exist "%APP%\python\pythonw.exe" set "PYW=%APP%\python\pythonw.exe"
 if not defined PY for %%p in (python.exe) do if not defined PY if exist "%%~$PATH:p" set "PY=%%~$PATH:p"
 if not defined PY goto :nopy
-if not defined PYW call :derivepyw
-if not defined PYW set "PYW=%PY%"
 
 if /i "%~1"=="dry" goto :dry
 
 rem ---------- 3) 清掉上次「停止服务」留下的标记（否则这次起不来）----------
 if exist "%FLAG%" del /q "%FLAG%" >nul 2>&1
 
-rem ---------- 4) 起后台守护（命名互斥体单实例，负责拉起并盯着服务）----------
-if exist "%APP%\watchdog.pyw" (
-    start "" /min "%PYW%" "%APP%\watchdog.pyw" --port %PORT% --dir "%APP%"
-)
-
-rem ---------- 5) 等守护把服务拉起来（最多 20 秒）----------
-echo   正在准备服务...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ok=$false; for($i=0;$i -lt 40;$i++){ try{ $r=Invoke-WebRequest -UseBasicParsing -Uri '%URL%/api/ping' -TimeoutSec 2; if($r.StatusCode -eq 200){$ok=$true; break} }catch{}; Start-Sleep -Milliseconds 500 }; if(-not $ok){ exit 1 }"
-if errorlevel 1 goto :fallback
-
-echo   服务已就绪，正在打开窗口...
+rem ---------- 4) 先打开 App 窗口，再前台启动服务 ----------
+rem 前台运行：这个黑窗口就是服务本身，关掉窗口 = 停止服务。
+rem 守护不抢跑：先起一个后台等待器，/api/ping 通了才拉起 watchdog（见 :guard）。
+echo   正在启动服务...
 if /i not "%~1"=="noopen" call :openapp
+call :startguard
+
+"%PY%" "%APP%\server.py" --port %PORT%
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" goto :failed
+
 echo.
-echo   关掉窗口（或在页面里点「停止服务」）就会全部停掉，后台不会残留。
-echo   下次要用再双击这个图标就行。
-goto :done
-
-:fallback
-echo   守护没起来，改为直接启动服务...
-start "" /min "%PYW%" "%APP%\server.py" --port %PORT%
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ok=$false; for($i=0;$i -lt 40;$i++){ try{ $r=Invoke-WebRequest -UseBasicParsing -Uri '%URL%/api/ping' -TimeoutSec 2; if($r.StatusCode -eq 200){$ok=$true; break} }catch{}; Start-Sleep -Milliseconds 500 }; if(-not $ok){ exit 1 }"
-if errorlevel 1 goto :failed
-echo   服务已就绪（无守护模式，关掉窗口照样会停）。
-if /i not "%~1"=="noopen" call :openapp
+echo   服务已停止。
 goto :done
 
 :failed
-echo   [错误] 服务没有起来。下面是最近的日志：
-if exist "%APP%\logs\watchdog.log" (
-    echo   ---- watchdog.log 最后 10 行 ----
-    powershell -NoProfile -Command "Get-Content -LiteralPath '%APP%\logs\watchdog.log' -Tail 10 -Encoding UTF8 -ErrorAction SilentlyContinue"
-)
-if exist "%APP%\logs\server.log" (
-    echo   ---- server.log 最后 10 行 ----
-    powershell -NoProfile -Command "Get-Content -LiteralPath '%APP%\logs\server.log' -Tail 10 -Encoding UTF8 -ErrorAction SilentlyContinue"
-)
 echo.
-echo   可以先运行「诊断.bat」看环境检查结果。
+echo   [错误] 服务没有正常启动（退出码 %RC%）。
+echo   最常见原因是端口 %PORT% 已经被另一个实例占用。
+echo   可以先运行「停止服务.bat」，再重新双击本文件。
+if exist "%APP%\logs\server.log" call :showlog
 pause
 goto :done
 
@@ -85,26 +72,17 @@ goto :done
 echo   [dry] 端口=%PORT%
 echo   [dry] 目录=%APP%
 echo   [dry] Python=%PY%
-echo   [dry] PythonW=%PYW%
 echo   [dry] 浏览器=%BROWSER%
 echo   [dry] 退出标记=%FLAG%
 goto :done
 
-:trybrowser
-if not defined BROWSER if exist "%~1" set "BROWSER=%~1"
+:showlog
+echo   ---- server.log 最后 10 行 ----
+powershell -NoProfile -Command "Get-Content -LiteralPath '%APP%\logs\server.log' -Tail 10 -Encoding UTF8 -ErrorAction SilentlyContinue"
 goto :eof
 
-:derivepyw
-rem 先看 python.exe 旁边有没有 pythonw.exe（安装包自带的 python 目录已处理）
-for %%q in ("%PY%") do set "PYDIR=%%~dpq"
-if exist "%PYDIR%pythonw.exe" set "PYW=%PYDIR%pythonw.exe"
-if defined PYW goto :eof
-rem 再问解释器自己：uv / venv 这种 shim 旁边不是真解释器目录
-set "PYWPROBE=%TEMP%\lt-pyw-%RANDOM%.txt"
-if not defined TEMP set "PYWPROBE=%APP%\logs\.pyw-probe.txt"
-"%PY%" -c "import os,sys;p=os.path.join(os.path.dirname(sys.executable),'pythonw.exe');print(p if os.path.exists(p) else '')" > "%PYWPROBE%" 2>nul
-for /f "usebackq delims=" %%w in ("%PYWPROBE%") do if exist "%%w" set "PYW=%%w"
-if exist "%PYWPROBE%" del /q "%PYWPROBE%" >nul 2>&1
+:trybrowser
+if not defined BROWSER if exist "%~1" set "BROWSER=%~1"
 goto :eof
 
 :openapp
@@ -114,6 +92,24 @@ if defined BROWSER (
     start "" "%URL%"
 )
 goto :eof
+
+:startguard
+rem 后台拉起同一份 bat 的 :guard 分支（/b = 不新开窗口，关控制台时一起结束）
+if not defined PYW (
+    echo   [提示] 没找到 pythonw.exe，本次不启动守护（服务照常运行）。
+    goto :eof
+)
+start "" /b "%~f0" __guard
+goto :eof
+
+:guard
+rem 等 /api/ping 真的返回 200 再启动守护；最多等 120 秒，超时就放弃，什么都不拉起。
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$u='%URL%/api/ping'; for($i=0;$i -lt 120;$i++){ try { if((Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 $u).StatusCode -eq 200){ exit 0 } } catch {}; Start-Sleep -Milliseconds 500 }; exit 1" >nul 2>&1
+if errorlevel 1 exit /b 0
+rem 注意：--dir 不能用 "%~dp0"（结尾的 \ 会把引号转义掉，Python 收到带引号的坏路径），
+rem 这里统一用去掉尾部反斜杠的 %APP%；脚本路径仍用 "%~dp0watchdog.pyw"。
+start "" /min "%PYW%" "%~dp0watchdog.pyw" --port %PORT% --dir "%APP%"
+exit /b 0
 
 :nodir
 echo   [错误] 找不到 server.py：
